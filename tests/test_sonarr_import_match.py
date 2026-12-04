@@ -83,9 +83,11 @@ def mocked_io(monkeypatch):
     monkeypatch.setattr(handlers, "COMMENT_ON_ACTION", True)
     handlers._PENDING_IMPORTS.clear()
     handlers._PENDING_IMPORT_GROUPS.clear()
+    handlers._MEDIA_COOLDOWN.clear()
     yield calls
     handlers._PENDING_IMPORTS.clear()
     handlers._PENDING_IMPORT_GROUPS.clear()
+    handlers._MEDIA_COOLDOWN.clear()
 
 
 def test_import_confirms_pending_issue_comments_and_closes(mocked_io):
@@ -156,19 +158,22 @@ def test_handle_tv_confirm_mode_registers_and_does_not_close(mocked_io, monkeypa
 
 @pytest.fixture
 def mocked_tv(mocked_io, monkeypatch):
-    """mocked_io plus stubbed Sonarr delete/search; records delete calls."""
+    """mocked_io plus stubbed Sonarr delete/search; records delete + search calls."""
     deletes = []
+    searches = []
 
     async def fake_delete(series_id, episode_ids, instance=0):
         deletes.append((series_id, tuple(episode_ids)))
         return len(episode_ids)
 
     async def fake_search(episode_ids, instance=0):
+        searches.append(tuple(episode_ids))
         return None
 
     monkeypatch.setattr(handlers.S, "delete_episodefiles", fake_delete)
     monkeypatch.setattr(handlers.S, "trigger_episode_search", fake_search)
     mocked_io["deletes"] = deletes
+    mocked_io["searches"] = searches
     return mocked_io
 
 
@@ -186,17 +191,21 @@ def test_handle_tv_flag_off_closes_at_search_time(mocked_tv, monkeypatch):
     assert handlers._PENDING_IMPORTS == {}                   # nothing armed
 
 
-def test_handle_tv_other_bucket_does_not_register(mocked_tv, monkeypatch):
-    # 'other' = search-only (no file replaced) -> close at search time even in
-    # confirm mode; nothing to await an import for.
+def test_handle_tv_other_bucket_takes_no_action(mocked_tv, monkeypatch):
+    # 'other' covers content-mismatch complaints a blind re-download can't fix
+    # (Seerr has no dedicated "wrong content" type) — no delete, no search, no
+    # close; just flag it for a human and leave the issue open.
     monkeypatch.setattr(handlers.cfg, "CONFIRM_REPLACEMENT_IMPORT", True)
     series = {"id": 12, "title": "From", "tvdbId": 111}
 
     asyncio.run(handlers._handle_tv(777, series, 4, 6, [555], "other"))
 
     assert (12, 4, 6) not in handlers._PENDING_IMPORTS       # not armed
-    assert mocked_tv["close"] == [777]                       # closed at search time
+    assert mocked_tv["close"] == []                          # left open for a human
     assert mocked_tv["deletes"] == []                        # 'other' never deletes
+    assert mocked_tv["searches"] == []                       # 'other' never searches either
+    assert mocked_tv["comment"] and "human" in mocked_tv["comment"][0][1].lower()
+    assert any("manual review" in m.lower() for _, m in mocked_tv["notify"])
 
 
 # --- M3/L11: several issues on one episode, in-flight dedup -----------------
