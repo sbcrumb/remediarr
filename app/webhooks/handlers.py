@@ -300,6 +300,36 @@ def _bump_cooldown(issue_id: int) -> None:
     import time
     _COOLDOWN[issue_id] = time.time() + _COOLDOWN_SEC
 
+# Media-level cooldown — separate from the per-issue one above, which only
+# ever recognizes the SAME Seerr issue_id firing again (a comment reply, a
+# duplicate webhook delivery). Two different issue_ids reporting the same
+# underlying movie/episode (one person filing twice with a different Seerr
+# issue type, or two different people hitting the same bad episode) each get
+# a fresh issue_id, so the per-issue cooldown never sees them as related and
+# each would run its own delete+redownload independently. _PENDING_IMPORTS
+# already merges a second confirm-eligible duplicate into the first one's
+# in-flight wait (see _register_pending_import), but that merge only exists
+# while the first remediation is still pending; a duplicate arriving shortly
+# after the first one already resolved would otherwise still start a brand
+# new cycle on an episode that was just fixed. Keyed on the media itself
+# (not the issue), checked once per handler before any Sonarr/Radarr action.
+_MEDIA_COOLDOWN: Dict[Tuple, float] = {}
+_MEDIA_COOLDOWN_SEC = int(os.getenv("REMEDIARR_MEDIA_COOLDOWN_SEC", "1800"))
+
+def _under_media_cooldown(key: Tuple) -> bool:
+    import time
+    now = time.time()
+    ts = _MEDIA_COOLDOWN.get(key, 0)
+    if now < ts:
+        rem = int(ts - now)
+        log.info("Media %s under cooldown (%ss remaining) — skipping duplicate remediation.", key, rem)
+        return True
+    return False
+
+def _bump_media_cooldown(key: Tuple) -> None:
+    import time
+    _MEDIA_COOLDOWN[key] = time.time() + _MEDIA_COOLDOWN_SEC
+
 _ALL_EPISODES_SENTINELS = {"all episodes", "all", "0", ""}
 
 def _parse_episode_list_from_text(text: str, known_season: Optional[int] = None) -> List[int]:
@@ -726,7 +756,21 @@ async def _blocklist_episodes(series_id: int, episode_ids: List[int], instance: 
 async def _handle_movie(issue_id: int, movie: Dict[str, Any], bucket: str, instance: int = 0) -> None:
     movie_id = movie["id"]
     title = movie.get("title") or f"Movie {movie_id}"
-    
+
+    # "Other" covers everything that isn't a clean video/audio/subtitle defect —
+    # including content-mismatch complaints Seerr has no dedicated type for. A
+    # blind delete+redownload can't fix those, and closing on search-trigger
+    # alone (the old behavior) claimed "fixed" without verifying anything. Take
+    # no action at all; leave it for a human.
+    if bucket == "other":
+        msg = (f"{title}: reported as \"Other\" — this needs a human to take a look. "
+               f"I'm not making any automatic changes. Please check manually and close "
+               f"this once it's resolved.")
+        if COMMENT_ON_ACTION:
+            await jelly_comment(issue_id, f"{PREFIX} {msg}")
+        await notify("Remediarr - Movie", f"{title}: needs manual review (Other)")
+        return
+
     # Handle subtitle issues with Bazarr if enabled and configured
     if bucket == "subtitle":
         bazarr_handled = await _handle_subtitle_with_bazarr(issue_id, "movie", movie_id, title)
@@ -736,17 +780,29 @@ async def _handle_movie(issue_id: int, movie: Dict[str, Any], bucket: str, insta
                 closed = await jelly_close(issue_id)
                 log.info("Issue %s close attempt: %s", issue_id, "success" if closed else "failed")
             return
-        
+
         # Fall back to traditional approach if Bazarr not available or failed
         log.info("Falling back to traditional subtitle handling for movie %s", movie_id)
-    
+
     # Confirm-import mode applies only to replace buckets (audio/video/subtitle/wrong).
-    # "other"/search-only and Bazarr-handled subtitle fixes always close at action time.
+    # Bazarr-handled subtitle fixes always close at action time.
     confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
     already_pending = confirm and movie_id in _PENDING_MOVIE_IMPORTS
+    media_key = ("movie", movie_id)
 
-    # Delete + re-search unless a remediation for this movie is already in flight.
+    # Delete + re-search unless a remediation for this movie is already in flight,
+    # or one already ran and resolved recently (the media-level cooldown below) —
+    # a second issue_id for the same movie, reported after the first already
+    # finished, would otherwise start a brand new cycle on a movie just fixed
+    # minutes ago.
     if not already_pending:
+        if _under_media_cooldown(media_key):
+            msg = (f"{title}: already remediated recently from another report on this movie — "
+                   f"not repeating the fix. If it's still broken, comment again and I'll take another pass.")
+            if COMMENT_ON_ACTION:
+                await jelly_comment(issue_id, f"{PREFIX} {msg}")
+            return
+
         if bucket in ("audio", "video", "subtitle", "wrong"):
             await _blocklist_movie(movie_id, instance=instance)
             log.info("Deleting movie files for movie %s", movie_id)
@@ -754,6 +810,7 @@ async def _handle_movie(issue_id: int, movie: Dict[str, Any], bucket: str, insta
             log.info("Deleted %s movie files", removed)
         log.info("Triggering search for movie %s", movie_id)
         await R.trigger_search_movie(movie_id, instance=instance)
+        _bump_media_cooldown(media_key)
 
     # Confirm-import mode: register the issue as pending and post an interim comment.
     # The Radarr "On Import" webhook (handle_radarr_import) finalizes it once the
@@ -779,6 +836,21 @@ async def _handle_movie(issue_id: int, movie: Dict[str, Any], bucket: str, insta
 async def _handle_tv_specific_episodes(issue_id: int, series: Dict[str, Any], season: int, episodes: List[int], bucket: str, instance: int = 0) -> None:
     series_id = series["id"]
     title = series.get("title") or f"Series {series_id}"
+
+    # "Other" covers everything that isn't a clean video/audio/subtitle defect —
+    # including content-mismatch complaints Seerr has no dedicated type for. A
+    # blind delete+redownload can't fix those, and closing on search-trigger
+    # alone (the old behavior) claimed "fixed" without verifying anything. Take
+    # no action at all; leave it for a human.
+    if bucket == "other":
+        ep_list = ", ".join(f"E{e:02d}" for e in episodes)
+        msg = (f"{title} S{season:02d} ({ep_list}): reported as \"Other\" — this needs "
+               f"a human to take a look. I'm not making any automatic changes. Please "
+               f"check manually and close this once it's resolved.")
+        if COMMENT_ON_ACTION:
+            await jelly_comment(issue_id, f"{PREFIX} {msg}")
+        await notify(f"Remediarr - TV", f"{title} S{season:02d} ({ep_list}): needs manual review (Other)")
+        return
 
     all_episode_ids: List[int] = []
     handled_eps: List[Tuple[int, List[int]]] = []
@@ -846,6 +918,20 @@ async def _handle_tv_season(issue_id: int, series: Dict[str, Any], season: int, 
     series_id = series["id"]
     title = series.get("title") or f"Series {series_id}"
 
+    # "Other" covers everything that isn't a clean video/audio/subtitle defect —
+    # including content-mismatch complaints Seerr has no dedicated type for. A
+    # blind delete+redownload can't fix those, and closing on search-trigger
+    # alone (the old behavior) claimed "fixed" without verifying anything. Take
+    # no action at all; leave it for a human.
+    if bucket == "other":
+        msg = (f"{title} Season {season:02d}: reported as \"Other\" — this needs a human "
+               f"to take a look. I'm not making any automatic changes. Please check "
+               f"manually and close this once it's resolved.")
+        if COMMENT_ON_ACTION:
+            await jelly_comment(issue_id, f"{PREFIX} {msg}")
+        await notify(f"Remediarr - TV Season", f"{title} Season {season:02d}: needs manual review (Other)")
+        return
+
     if bucket == "subtitle":
         tvdb_id = series.get("tvdbId")
         if tvdb_id and _is_bazarr_enabled():
@@ -904,7 +990,21 @@ async def _handle_tv_season(issue_id: int, series: Dict[str, Any], season: int, 
 async def _handle_tv(issue_id: int, series: Dict[str, Any], season: int, episode: int, episode_ids: List[int], bucket: str, instance: int = 0) -> None:
     series_id = series["id"]
     title = series.get("title") or f"Series {series_id}"
-    
+
+    # "Other" covers everything that isn't a clean video/audio/subtitle defect —
+    # including content-mismatch complaints Seerr has no dedicated type for. A
+    # blind delete+redownload can't fix those, and closing on search-trigger
+    # alone (the old behavior) claimed "fixed" without verifying anything. Take
+    # no action at all; leave it for a human.
+    if bucket == "other":
+        msg = (f"{title} S{season:02d}E{episode:02d}: reported as \"Other\" — this needs "
+               f"a human to take a look. I'm not making any automatic changes. Please "
+               f"check manually and close this once it's resolved.")
+        if COMMENT_ON_ACTION:
+            await jelly_comment(issue_id, f"{PREFIX} {msg}")
+        await notify(f"Remediarr - TV", f"{title} S{season:02d}E{episode:02d}: needs manual review (Other)")
+        return
+
     # Handle subtitle issues with Bazarr if enabled and configured
     if bucket == "subtitle":
         # For TV shows, we need the TVDB ID to find the series in Bazarr
@@ -917,22 +1017,32 @@ async def _handle_tv(issue_id: int, series: Dict[str, Any], season: int, episode
                     closed = await jelly_close(issue_id)
                     log.info("Issue %s close attempt: %s", issue_id, "success" if closed else "failed")
                 return
-        
+
         # Fall back to traditional approach if Bazarr not available or failed
         log.info("Falling back to traditional subtitle handling for series %s", series_id)
-    
-    # Confirm-import mode applies only to the replace buckets (audio/video/subtitle):
-    # an "other"/search-only bucket replaces nothing, so there's no import to await
-    # and it falls through to the normal comment+close below. NB Bazarr-handled
-    # subtitle fixes return early above and always close at action time (a Bazarr
-    # search produces no Sonarr import to wait for).
+
+    # Confirm-import mode applies only to the replace buckets (audio/video/subtitle).
+    # NB Bazarr-handled subtitle fixes return early above and always close at action
+    # time (a Bazarr search produces no Sonarr import to wait for).
     confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
     already_pending = confirm and (series_id, season, episode) in _PENDING_IMPORTS
+    media_key = ("tv", series_id, season, episode)
 
     # Delete + re-search — unless a remediation for this exact episode is already in
-    # flight (same download in progress); re-deleting it would be wasteful, so we
-    # just attach this issue to the existing pending entry below.
+    # flight (same download in progress; re-deleting it would be wasteful, so we
+    # just attach this issue to the existing pending entry below), or one already
+    # ran and resolved recently (the media-level cooldown below) — a second
+    # issue_id for the same episode, reported after the first already finished,
+    # would otherwise start a brand new cycle on an episode just fixed minutes ago.
     if not already_pending:
+        if _under_media_cooldown(media_key):
+            msg = (f"{title} S{season:02d}E{episode:02d}: already remediated recently from "
+                   f"another report on this episode — not repeating the fix. If it's still "
+                   f"broken, comment again and I'll take another pass.")
+            if COMMENT_ON_ACTION:
+                await jelly_comment(issue_id, f"{PREFIX} {msg}")
+            return
+
         removed = 0
         if bucket in ("audio", "video", "subtitle", "wrong"):
             await _blocklist_episodes(series_id, episode_ids, instance=instance)
@@ -941,6 +1051,7 @@ async def _handle_tv(issue_id: int, series: Dict[str, Any], season: int, episode
             log.info("Deleted %s episode files", removed)
         log.info("Triggering search for series %s episodes %s", series_id, episode_ids)
         await S.trigger_episode_search(episode_ids, instance=instance)
+        _bump_media_cooldown(media_key)
 
     # Confirm-import mode: don't claim success/close yet. Register the issue as
     # pending and post an interim comment; the Sonarr "On Import" webhook
