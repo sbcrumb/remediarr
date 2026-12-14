@@ -1,15 +1,13 @@
-FROM python:3.11-slim
+FROM python:3.11-alpine
 WORKDIR /app
 
-# System deps (curl for healthcheck/debug)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    git \
-    && rm -rf /var/lib/apt/lists/*
+# System deps (curl for healthcheck/debug, git for runtime version/repo checks)
+RUN apk add --no-cache curl git
 
 # ---- Dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip "setuptools>=78.1.1" "wheel>=0.46.2" "jaraco.context>=6.1.0" \
+    && pip install --no-cache-dir -r requirements.txt
 
 # ---- App code
 COPY app ./app
