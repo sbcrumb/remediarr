@@ -334,28 +334,25 @@ def _bump_media_cooldown(key: Tuple) -> None:
 _ALL_EPISODES_SENTINELS = {"all episodes", "all", "0", ""}
 
 def _parse_episode_list_from_text(text: str, known_season: Optional[int] = None) -> List[int]:
-    """Extract specific episode numbers from free text.
-    Handles: 'episodes 3,4,5,6,22', 'ep 3-6 and 22', 'eps 3, 4, 5'.
-    Returns sorted deduplicated list, or [] if nothing specific found.
-    """
-    if not text:
-        return []
-    episodes: set = set()
-    # Match after episode/ep/eps keyword
-    for m in re.finditer(r'\bep(?:isodes?|s)?\s+([\d,\s\-\–]+(?:and\s+[\d,\s\-\–]+)*)', text, re.IGNORECASE):
-        block = m.group(1)
-        # Expand ranges like 3-6
-        for rng in re.finditer(r'(\d+)\s*[-\–]\s*(\d+)', block):
-            start, end = int(rng.group(1)), int(rng.group(2))
-            if start < end and (end - start) <= 50:
-                episodes.update(range(start, end + 1))
-        # Individual numbers
-        for n in re.finditer(r'\d+', block):
-            val = int(n.group())
-            if 1 <= val <= 999:
-                episodes.add(val)
-    if known_season is not None:
-        episodes.discard(known_season)
+    """Read episode lists, short ranges and SxxExx references for one season."""
+    # "Episodes 1 and 3, 4K" must never add episode 4 to the request.
+    text = re.sub(r"\b(?:4\s*k|(?:480|720|1080|2160)p)\b", "quality", text or "", flags=re.I)
+    episodes = set()
+    for block in re.findall(r"\bep(?:isodes?|s)?\s+([\d,\s–-]+(?:and\s+[\d,\s–-]+)*)", text, re.I):
+        for lower, upper in re.findall(r"(\d+)\s*[-–]\s*(\d+)", block):
+            start, end = int(lower), int(upper)
+            if end < start or end - start > 50:
+                raise ValueError("Unclear episode range")
+            episodes.update(range(start, end + 1))
+        episodes.update(int(number) for number in re.findall(r"\d+", block))
+
+    for season_number, episode_number in re.findall(r"\bS(\d{1,3})E(\d{1,3})\b", text, re.I):
+        if known_season is not None and int(season_number) != known_season:
+            raise ValueError("Reported episode belongs to a different season")
+        episodes.add(int(episode_number))
+
+    if any(number < 1 or number > 1000 for number in episodes):
+        raise ValueError("Invalid episode number")
     return sorted(episodes)
 
 
@@ -875,57 +872,62 @@ async def _handle_tv_specific_episodes(issue_id: int, series: Dict[str, Any], se
         await notify(f"Remediarr - TV", f"{title} S{season:02d} ({ep_list}): needs manual review (Other)")
         return
 
-    all_episode_ids: List[int] = []
-    handled_eps: List[Tuple[int, List[int]]] = []
-
+    confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
+    store = pending_imports("sonarr", instance) if confirm else {}
+    handled_eps: Dict[int, List[int]] = {}
     for ep_num in episodes:
+        if (series_id, season, ep_num) in store:
+            handled_eps[ep_num] = []
+            continue
+        if confirm and _under_media_cooldown(("tv", instance, series_id, season, ep_num)):
+            continue
         ep_ids = await S.episode_ids_for(series_id, season, ep_num, instance=instance)
         if not ep_ids:
             log.info("No episode file in Sonarr for S%02dE%02d, skipping", season, ep_num)
             continue
-        all_episode_ids.extend(ep_ids)
-        handled_eps.append((ep_num, ep_ids))
+        handled_eps[ep_num] = ep_ids
 
     if not handled_eps:
         log.info("No matching episode files found in Sonarr for S%02d eps %s", season, episodes)
         return
 
-    ep_list = ", ".join(f"E{e:02d}" for e, _ in handled_eps)
+    ep_list = ", ".join(f"E{e:02d}" for e in handled_eps)
     label = f"S{season:02d} ({ep_list})"
 
-    # Confirm-import mode applies only to the replace buckets (audio/video/
-    # subtitle/wrong) — see _handle_tv's identical comment for why.
-    confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
+    fresh = list(handled_eps)
     if confirm:
-        _register_pending_import_group(series_id, season, [e for e, _ in handled_eps], issue_id, title, label, instance, tvdb_id=series.get("tvdbId"))
-
-    if bucket in ("audio", "video", "subtitle", "wrong"):
-        # Blocklist all reported episodes in ONE pass before deleting: episodes from
-        # the same season pack share a downloadId, and marking that grab failed twice
-        # would double-blocklist it and fire a second redownload.
-        await _blocklist_episodes(series_id, all_episode_ids, instance=instance)
-        for ep_num, ep_ids in handled_eps:
-            # One episode's delete failing (e.g. a Sonarr timeout) shouldn't abort
-            # the whole batch — every other episode here was just blocklisted above,
-            # so skipping the rest of the loop on an exception would leave them
-            # blocklisted but never actually deleted/re-searched, which is worse
-            # than not blocklisting at all.
-            try:
-                removed = await S.delete_episodefiles(series_id, ep_ids, instance=instance)
-                log.info("Deleted %s files for S%02dE%02d", removed, season, ep_num)
-            except Exception as e:
-                log.warning("Failed to delete files for S%02dE%02d: %s", season, ep_num, e)
-
-    await S.trigger_episode_search(all_episode_ids, instance=instance)
+        fresh = _register_pending_import_group(
+            series_id, season, fresh, issue_id, title, label, instance, tvdb_id=series.get("tvdbId")
+        )
+    all_episode_ids = [eid for ep in fresh for eid in handled_eps[ep]]
+    try:
+        if fresh and bucket in ("audio", "video", "subtitle", "wrong"):
+            # Episodes from the same season pack share a downloadId. Blocklist once.
+            await _blocklist_episodes(series_id, all_episode_ids, instance=instance)
+            for ep_num in fresh:
+                try:
+                    removed = await S.delete_episodefiles(series_id, handled_eps[ep_num], instance=instance)
+                    log.info("Deleted %s files for S%02dE%02d", removed, season, ep_num)
+                except Exception as e:
+                    log.warning("Failed to delete files for S%02dE%02d: %s", season, ep_num, e)
+        if all_episode_ids:
+            await S.trigger_episode_search(all_episode_ids, instance=instance)
+    except (Exception, asyncio.CancelledError):
+        if confirm:
+            _withdraw_issue(issue_id)
+        raise
 
     # Confirm-import mode: don't claim success/close yet. The Sonarr "On
     # Import" webhook (handle_sonarr_import) finalizes it once every
     # episode above has actually imported.
     if confirm:
+        for ep in fresh:
+            _bump_media_cooldown(("tv", instance, series_id, season, ep))
         if COMMENT_ON_ACTION:
-            msg = f"{title} {label}: deleted the file(s) and started re-download(s). I'll comment here once the replacements have imported."
+            msg = f"{title} {label}: re-download in progress. I'll comment here once the replacements have imported."
             await jelly_comment(issue_id, f"{PREFIX} {msg}")
-        await notify(f"Remediarr - TV", f"{title} {label}: re-download started; awaiting import")
+        if fresh:
+            await notify("Remediarr - TV", f"{title} {label}: re-download started; awaiting import")
         return
 
     msg = f"{title} {label}: replaced files; new downloads grabbed. Closing this issue. If anything's still off, comment and I'll take another pass."
@@ -975,25 +977,38 @@ async def _handle_tv_season(issue_id: int, series: Dict[str, Any], season: int, 
     confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
     if confirm:
         episode_nums = await S.get_episode_numbers_with_files_for_season(series_id, season, instance=instance)
+        # Deleted files disappear from Sonarr's hasFile list while a replacement is in flight.
+        pending = {ep for sid, sn, ep in pending_imports("sonarr", instance) if (sid, sn) == (series_id, season)}
+        if pending or any(_under_media_cooldown(("tv", instance, series_id, season, ep)) for ep in episode_nums):
+            await _handle_tv_specific_episodes(issue_id, series, season, sorted(pending.union(episode_nums)), bucket, instance)
+            return
         if episode_nums:
-            _register_pending_import_group(series_id, season, episode_nums, issue_id, title, label, instance, tvdb_id=series.get("tvdbId"))
+            _register_pending_import_group(
+                series_id, season, episode_nums, issue_id, title, label, instance, tvdb_id=series.get("tvdbId")
+            )
         else:
             log.info("No episode files in Sonarr for series %s season %s; nothing to confirm-wait on", series_id, season)
             confirm = False
 
-    if bucket in ("audio", "video", "subtitle", "wrong"):
-        all_ids = await S.get_all_episode_ids_for_season(series_id, season, instance=instance)
-        await _blocklist_episodes(series_id, all_ids, instance=instance)
-        removed = await S.delete_all_episodefiles_for_season(series_id, season, instance=instance)
-        log.info("Deleted %s episode files for series %s season %s", removed, series_id, season)
-
-    await S.trigger_season_search(series_id, season, instance=instance)
+    try:
+        if bucket in ("audio", "video", "subtitle", "wrong"):
+            all_ids = await S.get_all_episode_ids_for_season(series_id, season, instance=instance)
+            await _blocklist_episodes(series_id, all_ids, instance=instance)
+            removed = await S.delete_all_episodefiles_for_season(series_id, season, instance=instance)
+            log.info("Deleted %s episode files for series %s season %s", removed, series_id, season)
+        await S.trigger_season_search(series_id, season, instance=instance)
+    except (Exception, asyncio.CancelledError):
+        if confirm:
+            _withdraw_issue(issue_id)
+        raise
     log.info("Triggered SeasonSearch for series %s season %s", series_id, season)
 
     # Confirm-import mode: don't claim success/close yet. The Sonarr "On
     # Import" webhook (handle_sonarr_import) finalizes it once every episode
     # registered above has actually imported.
     if confirm:
+        for ep in episode_nums:
+            _bump_media_cooldown(("tv", instance, series_id, season, ep))
         if COMMENT_ON_ACTION:
             msg = f"{title} {label}: deleted the files and started a re-download. I'll comment here once the replacements have imported."
             await jelly_comment(issue_id, f"{PREFIX} {msg}")
@@ -1337,11 +1352,26 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
     # (and risk "fixing" a copy that was never broken while the real one stays
     # broken), look for an explicit quality keyword in the reporter's own
     # comment; if it's not there, ask instead of acting.
+    episode_text = ". ".join([
+        last or "",
+        str(enriched_payload.get("message") or ""),
+        str(enriched_payload["issue"].get("message") or ""),
+        str((enriched_payload.get("comment") or {}).get("comment_message") or ""),
+    ])
     if needs_clarification:
         sid = media.get("serviceId")
         sid4k = media.get("serviceId4k")
         title_hint = media.get("title") or media.get("name") or "this title"
-        _PENDING_INSTANCE_CLARIFICATION[issue_id] = {"bucket": bucket, "title": title_hint}
+        # A reply such as "4K" must not turn a list of episodes into a whole season.
+        pending = _PENDING_INSTANCE_CLARIFICATION.get(issue_id) or {"bucket": bucket, "title": title_hint}
+        if media_type in ("tv", "series") and not pending.get("episodes"):
+            reported = enriched_payload["issue"]
+            season = _to_int_or_none(reported.get("problemSeason", reported.get("affectedSeason")))
+            try:
+                pending["episodes"] = _parse_episode_list_from_text(episode_text, season)
+            except ValueError:
+                return {"ok": True, "detail": "ignored: ambiguous episode list"}
+        _PENDING_INSTANCE_CLARIFICATION[issue_id] = pending
         log.info("Issue %s: ambiguous instance (serviceId=%s serviceId4k=%s) — asking reporter to clarify",
                  issue_id, sid, sid4k)
         if COMMENT_ON_ACTION:
@@ -1357,7 +1387,7 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": True, "detail": "ignored: cooldown"}
 
     # Resolved (possibly via a clarification reply) — clear any pending entry.
-    _PENDING_INSTANCE_CLARIFICATION.pop(issue_id, None)
+    clarification = _PENDING_INSTANCE_CLARIFICATION.pop(issue_id, None)
 
     # === MOVIES ===
     if media_type == "movie":
@@ -1429,13 +1459,14 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": True, "detail": f"ignored: {str(e)}"}
 
         if episode == 0:
-            # Check issue description + comments for a specific episode list before nuking the whole season
-            text_to_scan = " ".join([
-                str(enriched_payload.get("message") or ""),
-                str((enriched_payload.get("issue") or {}).get("message") or ""),
-                str((enriched_payload.get("comment") or {}).get("comment_message") or ""),
-            ])
-            specific_eps = _parse_episode_list_from_text(text_to_scan, known_season=season)
+            try:
+                specific_eps = _parse_episode_list_from_text(episode_text, season)
+            except ValueError:
+                return {"ok": True, "detail": "ignored: ambiguous episode list"}
+            if clarification and clarification.get("episodes"):
+                if specific_eps and specific_eps != clarification["episodes"]:
+                    return {"ok": True, "detail": "ignored: episode selection changed"}
+                specific_eps = clarification["episodes"]
 
             if specific_eps:
                 log.info("Found specific episodes in text for S%02d: %s — handling individually", season, specific_eps)
