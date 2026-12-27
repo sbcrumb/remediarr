@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 
@@ -11,6 +12,9 @@ from app.services import radarr, sonarr
 from app.webhooks.handlers import handle_jellyseerr, handle_sonarr_import, handle_radarr_import
 
 router = APIRouter()
+
+# Keep replies and import callbacks from racing a search that is still starting.
+_headless = asyncio.Lock()
 
 
 def _eq(a: str, b: str) -> bool:
@@ -63,7 +67,8 @@ async def jellyseerr_webhook(
     _verify_shared_secret(raw, x_jellyseerr_signature)
 
     payload = await req.json()
-    return await handle_jellyseerr(payload)
+    async with _headless:
+        return await handle_jellyseerr(payload)
 
 
 async def _import_webhook(req: Request, service: str, instance: int | None = None) -> dict:
@@ -81,16 +86,12 @@ async def _import_webhook(req: Request, service: str, instance: int | None = Non
     if instance is not None and instance not in libraries:
         raise HTTPException(404, f"Unknown {service.title()} instance.")
 
-    # applicationUrl can differ from the internal address behind a proxy.
-    # Only use an exact, unique match. Never make a request to the supplied URL.
-    if instance is None and isinstance(payload.get("applicationUrl"), str):
-        base = payload["applicationUrl"].rstrip("/") + "/api/v3"
-        matches = [index for index, item in libraries.items() if item.base == base]
-        if len(matches) == 1:
-            instance = matches[0]
+    if payload.get("eventType") != "Download":
+        return {"ok": True, "detail": "ignored: not an import event"}
 
     handler = handle_sonarr_import if service == "sonarr" else handle_radarr_import
-    return await handler(payload, instance=instance)
+    async with _headless:
+        return await handler(payload, instance=instance)
 
 
 @router.post("/webhook/sonarr")

@@ -172,9 +172,18 @@ Seerr supports pointing at more than one Sonarr/Radarr instance — a separate "
 | `STARTUP_HEALTH_CHECK_RETRIES` | How many times to retry each Sonarr/Radarr/Bazarr health check at startup before giving up. Default `3`. | `3` |
 | `STARTUP_HEALTH_CHECK_DELAY` | Seconds to wait between startup health check retries. Default `10`. | `10` |
 
-> **Running multiple Sonarr/Radarr instances?** Configure an import webhook on each server. The existing `/webhook/sonarr` and `/webhook/radarr` URLs still work. Remediarr uses the sender's `applicationUrl` when it matches one configured address. Otherwise it checks which instance is waiting for that movie or episode. If more than one matches, it leaves the issues open and logs a warning.
+> **Running multiple Sonarr/Radarr instances?** Keep your existing `/webhook/sonarr` and `/webhook/radarr` URLs. Configure a webhook on each server. Remediarr checks the application URL and instance name against your configured servers. If those are inconclusive, it checks the TMDB ID (movies) or TVDB ID (series) and the local ID across the possible libraries. A missing response does not rule out a server.
 >
-> For an explicit match, append the [instance number](#multiple-sonarrradarr-instances) to each URL. For example, use `/webhook/sonarr/0` for `SONARR_URL` and `/webhook/sonarr/1` for `SONARR_URL_1`. The same applies to Radarr. Use numbered URLs when libraries overlap. Without a matching sender address, an unrelated import with the same local ID can look like the only pending match.
+> You can also give each server its own URL by appending its [instance number](#multiple-sonarrradarr-instances). Use the same number as the configured server, starting at `0`. Shared and numbered URLs can be used together.
+
+| Server | Shared URL path | Individual URL path |
+| --- | --- | --- |
+| `RADARR_URL` | `/webhook/radarr` | `/webhook/radarr/0` |
+| `RADARR_URL_1` | `/webhook/radarr` | `/webhook/radarr/1` |
+| `SONARR_URL` | `/webhook/sonarr` | `/webhook/sonarr/0` |
+| `SONARR_URL_1` | `/webhook/sonarr` | `/webhook/sonarr/1` |
+
+If the sender is ambiguous or the identifiers disagree, Remediarr logs a warning and leaves the report open. Give each server a unique instance name or use numbered URLs when both libraries have identical IDs.
 
 #### Setting up the Sonarr webhook (required for `CONFIRM_REPLACEMENT_IMPORT=true`)
 
@@ -290,8 +299,8 @@ APPRISE_URLS="discord://webhook_id/webhook_token;slack://hook_url"
 - `GET /health` - Simple health check  
 - `GET /health/detailed` - Health check including external services — every configured Sonarr/Radarr instance, not just the default
 - `POST /webhook/jellyseerr` - Main webhook endpoint (this path name is unchanged for backward compat, but it's the correct endpoint for Seerr too — Jellyseerr and Seerr send the same payload)
-- `POST /webhook/sonarr` - Sonarr "On Import" webhook (used only when `CONFIRM_REPLACEMENT_IMPORT=true`)
-- `POST /webhook/radarr` - Radarr "On Import" webhook (used only when `CONFIRM_REPLACEMENT_IMPORT=true`)
+- `POST /webhook/sonarr` or `POST /webhook/sonarr/{instance}` - Sonarr "On Import" webhook (used only when `CONFIRM_REPLACEMENT_IMPORT=true`)
+- `POST /webhook/radarr` or `POST /webhook/radarr/{instance}` - Radarr "On Import" webhook (used only when `CONFIRM_REPLACEMENT_IMPORT=true`)
 - `GET /docs` - Interactive API documentation
 
 ## Troubleshooting
@@ -327,6 +336,8 @@ APPRISE_URLS="discord://webhook_id/webhook_token;slack://hook_url"
 - If `SEERR_COMMENT_ON_ACTION=false`, Remediarr still won't guess, but it also won't post the clarifying question — the issue just stays open silently. Check the logs for "asking reporter to clarify" to see this happening, or reply with the quality keyword directly based on which instance you know is affected.
 
 **Issue stuck waiting for an import that already happened (`CONFIRM_REPLACEMENT_IMPORT`)**
+- Check the log for an ambiguous sender or conflicting IDs. A successful webhook test confirms connectivity, but a test event has no movie or episode to match. If necessary, use the numbered URLs above.
+- If Seerr fails to close an issue, the next matching import can retry the close. Confirmed imports are remembered for up to an hour (4,096 recent entries) to ignore duplicate notifications with a file or download ID.
 - Remediarr tracks "awaiting import" state in memory only, per movie/episode. If the instance handling that file didn't have its own "On Import" webhook configured yet (see the per-instance note above if you run more than one Sonarr/Radarr), the confirmation that closes the issue never arrives — even though the file actually imported fine.
 - Restarting the Remediarr container clears all pending "awaiting import" state. This is safe to do any time: it's purely in-memory, nothing else depends on it, and an issue with cleared pending state simply stays open rather than closing incorrectly — you may just need to close it manually if the underlying problem is already fixed.
 - Fix the webhook on the instance that was missing it so this doesn't happen on the next remediation.

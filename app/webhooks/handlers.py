@@ -10,6 +10,7 @@ from app.services.jellyseerr import (
 from app.services import radarr as R
 from app.services import sonarr as S
 from app.services import bazarr as B
+from app.webhooks import import_matching
 from app.services.arr_instances import InstanceNotConfiguredError
 from app.services.notify import notify
 from app.config import cfg, env_alias
@@ -390,16 +391,14 @@ def _pending_stores(service: str):
             yield index, store
 
 
-def _import_store(service: str, instance: Optional[int], keys: list) -> dict:
-    """A legacy callback can only confirm pending imports from one library."""
-    if instance is not None:
-        return pending_imports(service, instance)
-
-    matches = [store for _, store in _pending_stores(service) if not store.keys().isdisjoint(keys)]
-    if len(matches) > 1:
-        log.warning("Import matches multiple instances. Use /webhook/%s/<instance> for each server.", service)
-        return {}
-    return matches[0] if matches else {}
+def _withdraw_issue(issue_id: int) -> None:
+    """Remove just this report, keeping other reports for the same files."""
+    _PENDING_IMPORT_GROUPS.pop(issue_id, None)
+    for store in (_PENDING_IMPORTS, _PENDING_MOVIE_IMPORTS, *_EXTRA_IMPORTS.values()):
+        for key, entry in list(store.items()):
+            entry["issue_ids"].discard(issue_id)
+            if not entry["issue_ids"]:
+                del store[key]
 
 
 # Multi-instance 4K ambiguity: issues waiting on the reporter to say which
@@ -413,7 +412,7 @@ def _import_store(service: str, instance: Optional[int], keys: list) -> dict:
 _PENDING_INSTANCE_CLARIFICATION: Dict[int, Dict[str, Any]] = {}
 
 def _register_pending_import(series_id: int, season: int, episode: int,
-                             issue_id: int, title: str, instance: int = 0) -> bool:
+                             issue_id: int, title: str, instance: int = 0, tvdb_id: int | None = None) -> bool:
     """Arm an issue to be closed when Sonarr imports (series_id, season, episode).
 
     Returns True if this is the first issue waiting on that episode (the caller
@@ -425,7 +424,7 @@ def _register_pending_import(series_id: int, season: int, episode: int,
     store = pending_imports("sonarr", instance)
     existing = store.get(key)
     if existing is None:
-        store[key] = {"issue_ids": {issue_id}, "title": title}
+        store[key] = {"issue_ids": {issue_id}, "title": title, "catalogue_id": tvdb_id}
         fresh = True
     else:
         existing["issue_ids"].add(issue_id)
@@ -441,7 +440,7 @@ def _register_pending_import(series_id: int, season: int, episode: int,
 # one-key-per-issue model doesn't fit — an issue registered under N keys would
 # otherwise get N separate "imported" comments and N close attempts as each
 # episode's import webhook lands. Keyed by issue_id -> {"remaining": set of
-# (series_id, season, episode) still outstanding, "title": str, "label": str}
+# (series_id, season, episode) still outstanding, "instance": int, "label": str}
 # (label is how the final comment refers to the batch, e.g. "Season 02" or
 # "S02 (E01, E03)"). handle_sonarr_import only finalizes the issue once
 # "remaining" is empty. Same in-memory/best-effort/fail-safe caveat as
@@ -449,7 +448,8 @@ def _register_pending_import(series_id: int, season: int, episode: int,
 _PENDING_IMPORT_GROUPS: Dict[int, Dict[str, Any]] = {}
 
 def _register_pending_import_group(series_id: int, season: int, episodes: List[int],
-                                    issue_id: int, title: str, label: str, instance: int = 0) -> List[int]:
+                                    issue_id: int, title: str, label: str, instance: int = 0,
+                                    tvdb_id: int | None = None) -> List[int]:
     """Arm an issue to be closed only once every one of `episodes` has
     imported — the season/multi-episode counterpart to
     _register_pending_import. Each individual episode still shares
@@ -469,11 +469,11 @@ def _register_pending_import_group(series_id: int, season: int, episodes: List[i
         remaining.add(key)
         existing = store.get(key)
         if existing is None:
-            store[key] = {"issue_ids": {issue_id}, "title": title}
+            store[key] = {"issue_ids": {issue_id}, "title": title, "catalogue_id": tvdb_id}
             fresh.append(ep)
         else:
             existing["issue_ids"].add(issue_id)
-    _PENDING_IMPORT_GROUPS[issue_id] = {"remaining": remaining, "title": title, "label": label}
+    _PENDING_IMPORT_GROUPS[issue_id] = {"remaining": remaining, "instance": instance, "label": label}
     log.info("Awaiting Sonarr import to confirm issue %s (%s %s) — %d/%d episode(s) new remediation, %d episode(s) pending for this issue",
               issue_id, title, label, len(fresh), len(episodes), len(remaining))
     return fresh
@@ -508,7 +508,8 @@ def _sonarr_import_keys(payload: Dict[str, Any]) -> List[Tuple[int, int, int]]:
     return keys
 
 
-def _register_pending_movie_import(movie_id: int, issue_id: int, title: str, instance: int = 0) -> bool:
+def _register_pending_movie_import(movie_id: int, issue_id: int, title: str, instance: int = 0,
+                                   tmdb_id: int | None = None) -> bool:
     """Arm an issue to be closed when Radarr imports movie_id.
 
     Returns True if this is the first issue waiting on that movie (caller should
@@ -518,7 +519,7 @@ def _register_pending_movie_import(movie_id: int, issue_id: int, title: str, ins
     store = pending_imports("radarr", instance)
     existing = store.get(movie_id)
     if existing is None:
-        store[movie_id] = {"issue_ids": {issue_id}, "title": title}
+        store[movie_id] = {"issue_ids": {issue_id}, "title": title, "catalogue_id": tmdb_id}
         fresh = True
     else:
         existing["issue_ids"].add(issue_id)
@@ -838,7 +839,7 @@ async def _handle_movie(issue_id: int, movie: Dict[str, Any], bucket: str, insta
     # The Radarr "On Import" webhook (handle_radarr_import) finalizes it once the
     # replacement is actually on disk.
     if confirm:
-        _register_pending_movie_import(movie_id, issue_id, title, instance)
+        _register_pending_movie_import(movie_id, issue_id, title, instance, movie.get("tmdbId"))
         if COMMENT_ON_ACTION:
             msg = MSG_MOVIE_SEARCHING.format(title=title)
             await jelly_comment(issue_id, f"{PREFIX} {msg}")
@@ -896,7 +897,7 @@ async def _handle_tv_specific_episodes(issue_id: int, series: Dict[str, Any], se
     # subtitle/wrong) — see _handle_tv's identical comment for why.
     confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
     if confirm:
-        _register_pending_import_group(series_id, season, [e for e, _ in handled_eps], issue_id, title, label, instance)
+        _register_pending_import_group(series_id, season, [e for e, _ in handled_eps], issue_id, title, label, instance, tvdb_id=series.get("tvdbId"))
 
     if bucket in ("audio", "video", "subtitle", "wrong"):
         # Blocklist all reported episodes in ONE pass before deleting: episodes from
@@ -975,7 +976,7 @@ async def _handle_tv_season(issue_id: int, series: Dict[str, Any], season: int, 
     if confirm:
         episode_nums = await S.get_episode_numbers_with_files_for_season(series_id, season, instance=instance)
         if episode_nums:
-            _register_pending_import_group(series_id, season, episode_nums, issue_id, title, label, instance)
+            _register_pending_import_group(series_id, season, episode_nums, issue_id, title, label, instance, tvdb_id=series.get("tvdbId"))
         else:
             log.info("No episode files in Sonarr for series %s season %s; nothing to confirm-wait on", series_id, season)
             confirm = False
@@ -1079,7 +1080,7 @@ async def _handle_tv(issue_id: int, series: Dict[str, Any], season: int, episode
     # pending and post an interim comment; the Sonarr "On Import" webhook
     # (handle_sonarr_import) finalizes it once the replacement is actually on disk.
     if confirm:
-        _register_pending_import(series_id, season, episode, issue_id, title, instance)
+        _register_pending_import(series_id, season, episode, issue_id, title, instance, series.get("tvdbId"))
         if COMMENT_ON_ACTION:
             msg = MSG_TV_SEARCHING.format(title=title, season=season, episode=episode)
             await jelly_comment(issue_id, f"{PREFIX} {msg}")
@@ -1097,123 +1098,90 @@ async def _handle_tv(issue_id: int, series: Dict[str, Any], season: int, episode
     await notify(f"Remediarr - TV", f"{title} S{season:02d}E{episode:02d}: fixed")
 
 async def handle_sonarr_import(payload: Dict[str, Any], instance: Optional[int] = None) -> Dict[str, Any]:
-    """Sonarr "On Import" webhook entry (POST /webhook/sonarr).
-
-    Only acts when CONFIRM_REPLACEMENT_IMPORT armed an issue: matches the imported
-    episode against the pending map and, on a hit, posts the success comment +
-    closes the Seerr issue. Any import with no pending issue is a no-op.
-    """
     keys = _sonarr_import_keys(payload)
+    return await _confirm_import("sonarr", instance, payload, keys)
+
+
+async def handle_radarr_import(payload: Dict[str, Any], instance: Optional[int] = None) -> Dict[str, Any]:
+    movie_id = _radarr_import_movie_id(payload)
+    return await _confirm_import("radarr", instance, payload, [movie_id] if movie_id else [])
+
+
+async def _confirm_import(service: str, instance: int | None, payload: dict, keys: list) -> dict:
     if not keys:
         return {"ok": True, "detail": "ignored: not an import event"}
 
-    store = _import_store("sonarr", instance, keys)
+    # Most imports have nothing to do with an issue. Avoid network calls for them.
+    ignored = {"ok": True, "detail": "ignored: no pending issue for this import"}
+    if all(store.keys().isdisjoint(keys) for _, store in _pending_stores(service)):
+        return ignored
+
+    movie = service == "radarr"
+    catalogue_id = payload["movie"].get("tmdbId") if movie else payload["series"].get("tvdbId")
+    if catalogue_id is not None and (type(catalogue_id) is not int or catalogue_id < 1):
+        return {"ok": True, "detail": "ignored: invalid catalogue ID"}
+    index = await import_matching.match_instance(service, payload, instance, catalogue_id)
+    if index is None:
+        log.warning("Cannot identify %s sender. Check /webhook/%s/<instance> on each server.", service, service)
+        return {"ok": True, "detail": "ignored: ambiguous or conflicting sender"}
+
+    store = pending_imports(service, index)
     handled = 0
     for key in dict.fromkeys(keys):
-        # Claim the entry atomically (pop) so a duplicate webhook — Sonarr fires
-        # both "On Import" and "On Import Complete" for the same file — sees None
-        # and no-ops instead of double-closing.
-        pending = store.pop(key, None)
-        if not pending:
+        entry = store.get(key)
+        if not entry:
             continue
-        _, season, episode = key
+        if catalogue_id and entry.get("catalogue_id") and entry["catalogue_id"] != catalogue_id:
+            log.warning("Ignoring %s[%s] import for %s with a different catalogue ID", service, index, key)
+            continue
+        deliveries = import_matching.delivery_ids(payload, service, index, key)
+        if import_matching.already_handled(deliveries):
+            continue
+        pending = store.pop(key)
         title = pending["title"]
-        issue_ids = sorted(pending["issue_ids"])
-        log.info("Sonarr import confirms %d issue(s) for %s S%02dE%02d — finalizing",
-                 len(issue_ids), title, season, episode)
-        # Finalize each issue independently: a Seerr error on one (jelly_comment
-        # raises on 4xx/5xx) must not drop the others or abort sibling keys. Only
-        # the issues that failed get re-armed, so we never lose an issue and never
-        # re-close one that already closed.
         failed = set()
-        for issue_id in issue_ids:
-            # A season/multi-episode issue is grouped — it waits on several
-            # keys, not just this one, and only finalizes once all of them
-            # have imported. See _PENDING_IMPORT_GROUPS.
+        for issue_id in sorted(pending["issue_ids"]):
             group = _PENDING_IMPORT_GROUPS.get(issue_id)
-            if group is not None:
+            if group:
+                if group["instance"] != index:
+                    failed.add(issue_id)
+                    continue
                 group["remaining"].discard(key)
                 if group["remaining"]:
-                    log.info("Issue %s (%s %s): S%02dE%02d imported, %d episode(s) still pending",
-                             issue_id, title, group["label"], season, episode, len(group["remaining"]))
                     continue
-                label = group["label"]
-                try:
-                    if COMMENT_ON_ACTION:
-                        msg = f"{title} {label}: replacement(s) downloaded and imported. Closing this issue. If anything's still off, comment and I'll take another pass."
-                        await jelly_comment(issue_id, f"{PREFIX} {msg}")
-                    if CLOSE_ISSUES:
-                        closed = await jelly_close(issue_id)
-                        log.info("Issue %s close attempt: %s", issue_id, "success" if closed else "failed")
-                    _PENDING_IMPORT_GROUPS.pop(issue_id, None)
-                except Exception as e:
-                    log.warning("Finalize failed for grouped issue %s (%s %s); will retry on next import for S%02dE%02d: %s",
-                                issue_id, title, label, season, episode, e)
-                    failed.add(issue_id)
-                    # group is left registered (not popped), already-empty
-                    # remaining; re-arming just this key lets a duplicate/
-                    # future import for this episode retry the finalize.
-                continue
+
             try:
-                if COMMENT_ON_ACTION:
-                    msg = MSG_TV_IMPORTED.format(title=title, season=season, episode=episode)
+                if COMMENT_ON_ACTION and issue_id not in pending.get("commented", set()):
+                    if group:
+                        msg = (f"{title} {group['label']}: replacement(s) downloaded and imported. "
+                               "Closing this issue. If anything's still off, comment and I'll take another pass.")
+                    elif movie:
+                        msg = MSG_MOVIE_IMPORTED.format(title=title)
+                    else:
+                        msg = MSG_TV_IMPORTED.format(title=title, season=key[1], episode=key[2])
                     await jelly_comment(issue_id, f"{PREFIX} {msg}")
-                if CLOSE_ISSUES:
-                    closed = await jelly_close(issue_id)
-                    log.info("Issue %s close attempt: %s", issue_id, "success" if closed else "failed")
-            except Exception as e:
-                log.warning("Finalize failed for issue %s (%s S%02dE%02d); re-arming: %s",
-                            issue_id, title, season, episode, e)
+                    pending.setdefault("commented", set()).add(issue_id)
+                if CLOSE_ISSUES and not await jelly_close(issue_id):
+                    failed.add(issue_id)
+                    continue
+                _PENDING_IMPORT_GROUPS.pop(issue_id, None)
+            except Exception as exc:
+                log.warning("Could not finalise issue %s on %s[%s]: %s", issue_id, service, index, exc)
                 failed.add(issue_id)
+
+        # Keep failed closes available to a retried notification without
+        # repeating comments or closing any successful issues a second time.
         if failed:
-            store[key] = {"issue_ids": failed, "title": title}
-        if len(failed) < len(issue_ids):
-            await notify(f"Remediarr - TV", f"{title} S{season:02d}E{episode:02d}: replacement imported")
+            store[key] = {**pending, "issue_ids": failed}
+        else:
+            import_matching.remember(deliveries)
+        if len(failed) < len(pending["issue_ids"]):
+            label = title if movie else f"{title} S{key[1]:02d}E{key[2]:02d}"
+            await notify("Remediarr - Movie" if movie else "Remediarr - TV", f"{label}: replacement imported")
             handled += 1
 
-    if handled:
-        return {"ok": True, "detail": f"import handled: {handled}"}
-    return {"ok": True, "detail": "ignored: no pending issue for this import"}
+    return {"ok": True, "detail": f"import handled: {handled}"} if handled else ignored
 
-async def handle_radarr_import(payload: Dict[str, Any], instance: Optional[int] = None) -> Dict[str, Any]:
-    """Radarr "On Import" webhook entry (POST /webhook/radarr).
-
-    Only acts when CONFIRM_REPLACEMENT_IMPORT armed an issue: matches the imported
-    movie against the pending map and, on a hit, posts the success comment +
-    closes the Seerr issue. Any import with no pending issue is a no-op.
-    """
-    movie_id = _radarr_import_movie_id(payload)
-    if movie_id is None:
-        return {"ok": True, "detail": "ignored: not an import event"}
-
-    store = _import_store("radarr", instance, [movie_id])
-    pending = store.pop(movie_id, None)
-    if not pending:
-        return {"ok": True, "detail": "ignored: no pending issue for this import"}
-
-    title = pending["title"]
-    issue_ids = sorted(pending["issue_ids"])
-    log.info("Radarr import confirms %d issue(s) for %s — finalizing", len(issue_ids), title)
-
-    failed = set()
-    for issue_id in issue_ids:
-        try:
-            if COMMENT_ON_ACTION:
-                msg = MSG_MOVIE_IMPORTED.format(title=title)
-                await jelly_comment(issue_id, f"{PREFIX} {msg}")
-            if CLOSE_ISSUES:
-                closed = await jelly_close(issue_id)
-                log.info("Issue %s close attempt: %s", issue_id, "success" if closed else "failed")
-        except Exception as e:
-            log.warning("Finalize failed for issue %s (%s); re-arming: %s", issue_id, title, e)
-            failed.add(issue_id)
-
-    if failed:
-        store[movie_id] = {"issue_ids": failed, "title": title}
-    if len(failed) < len(issue_ids):
-        await notify("Remediarr - Movie", f"{title}: replacement imported")
-        return {"ok": True, "detail": "import handled"}
-    return {"ok": True, "detail": "ignored: all finalizations failed; re-armed"}
 
 async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Main webhook entry. We always fetch the issue to normalize fields."""
@@ -1231,8 +1199,14 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     log.info("Processing issue %s", issue_id)
 
-    # Skip if issue is already resolved to prevent processing resolved issue webhooks
-    if (payload.get("issue") or {}).get("issue_status") == "RESOLVED":
+    notice = str(payload.get("notification_type", "")).strip().upper()
+    event = str(payload.get("event", "")).strip().lower()
+    reopened = notice == "ISSUE_REOPENED" or event.endswith("issue reopened")
+    if (notice == "ISSUE_RESOLVED" or event.endswith("issue resolved")
+            or str(raw_issue.get("issue_status", "")).upper() in ("RESOLVED", "2")):
+        _withdraw_issue(issue_id)
+        _PENDING_INSTANCE_CLARIFICATION.pop(issue_id, None)
+        _COOLDOWN.pop(issue_id, None)
         log.info("Issue %s already resolved, skipping", issue_id)
         return {"ok": True, "detail": "ignored: issue already resolved"}
 
@@ -1258,6 +1232,22 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
     last = await jelly_last_human_comment(issue_id)
     log.info("Jellyseerr: last human comment on issue %s: %r", issue_id, last)
     
+    instance, needs_clarification = _resolve_instance_for_action(media, last)
+    if cfg.CONFIRM_REPLACEMENT_IMPORT:
+        service = "radarr" if media_type == "movie" else "sonarr"
+        for index, store in _pending_stores(service):
+            if any(issue_id in entry["issue_ids"] for entry in store.values()):
+                if index == instance:
+                    return {"ok": True, "detail": "ignored: already awaiting import"}
+                if not reopened:
+                    return {"ok": True, "detail": "ignored: awaiting import on another instance"}
+                _withdraw_issue(issue_id)
+                break
+
+    if reopened:
+        _COOLDOWN.pop(issue_id, None)
+        _PENDING_INSTANCE_CLARIFICATION.pop(issue_id, None)
+
     # Skip if our own comment (prevent loops)
     if is_our_comment(last):
         log.info("Last comment is ours; skipping.")
@@ -1347,7 +1337,6 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
     # (and risk "fixing" a copy that was never broken while the real one stays
     # broken), look for an explicit quality keyword in the reporter's own
     # comment; if it's not there, ask instead of acting.
-    instance, needs_clarification = _resolve_instance_for_action(media, last)
     if needs_clarification:
         sid = media.get("serviceId")
         sid4k = media.get("serviceId4k")
@@ -1364,20 +1353,11 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
             await jelly_comment(issue_id, msg)
         return {"ok": True, "detail": "ignored: ambiguous instance (4k vs standard), awaiting clarification"}
 
-    # Resolved (possibly via a clarification reply) — clear any pending entry.
-    _PENDING_INSTANCE_CLARIFICATION.pop(issue_id, None)
-
-    # Cooldown guard
     if _under_cooldown(issue_id):
         return {"ok": True, "detail": "ignored: cooldown"}
 
-    # A later reply must not move a pending issue to another library.
-    if cfg.CONFIRM_REPLACEMENT_IMPORT:
-        service = "radarr" if media_type == "movie" else "sonarr"
-        for index, store in _pending_stores(service):
-            if index != instance and any(issue_id in entry["issue_ids"] for entry in store.values()):
-                log.warning("Issue %s is already waiting for %s instance %s", issue_id, service, index)
-                return {"ok": True, "detail": "ignored: awaiting import on another instance"}
+    # Resolved (possibly via a clarification reply) — clear any pending entry.
+    _PENDING_INSTANCE_CLARIFICATION.pop(issue_id, None)
 
     # === MOVIES ===
     if media_type == "movie":
