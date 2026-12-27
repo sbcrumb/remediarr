@@ -172,7 +172,9 @@ Seerr supports pointing at more than one Sonarr/Radarr instance — a separate "
 | `STARTUP_HEALTH_CHECK_RETRIES` | How many times to retry each Sonarr/Radarr/Bazarr health check at startup before giving up. Default `3`. | `3` |
 | `STARTUP_HEALTH_CHECK_DELAY` | Seconds to wait between startup health check retries. Default `10`. | `10` |
 
-> **Running multiple Sonarr/Radarr instances?** (see [Multiple Sonarr/Radarr Instances](#multiple-sonarrradarr-instances)) Set this webhook up on **every** instance, not just the default one — they all point at the exact same Remediarr URL below. Remediarr matches a confirmation by the movie/episode id, not by which instance sent it, so it doesn't matter which instance's webhook fires — only that each one has it configured at all. A file remediated on an instance with no webhook configured will never auto-close; see [Issues not auto-closing / stuck open](#common-issues) below.
+> **Running multiple Sonarr/Radarr instances?** Configure an import webhook on each server. The existing `/webhook/sonarr` and `/webhook/radarr` URLs still work. Remediarr uses the sender's `applicationUrl` when it matches one configured address. Otherwise it checks which instance is waiting for that movie or episode. If more than one matches, it leaves the issues open and logs a warning.
+>
+> For an explicit match, append the [instance number](#multiple-sonarrradarr-instances) to each URL. For example, use `/webhook/sonarr/0` for `SONARR_URL` and `/webhook/sonarr/1` for `SONARR_URL_1`. The same applies to Radarr. Use numbered URLs when libraries overlap. Without a matching sender address, an unrelated import with the same local ID can look like the only pending match.
 
 #### Setting up the Sonarr webhook (required for `CONFIRM_REPLACEMENT_IMPORT=true`)
 

@@ -372,18 +372,35 @@ def _is_all_episodes(value: Any) -> bool:
 # "title": str}. One episode can have several open issues (a re-open, or two people
 # reporting the same break); all of them close on the single import. In-memory and
 # best-effort: cleared on restart (a pending issue simply stays open — fail-safe).
-#
-# Known limitation (multi-instance, v3): this key is NOT instance-scoped.
-# series_id/movie_id are only unique within one Sonarr/Radarr instance's own
-# database, and Sonarr/Radarr's native "On Import" webhook carries no Seerr
-# serviceId concept to disambiguate which instance fired it. Two different
-# instances both happening to use the same series_id/movie_id for unrelated
-# shows/movies (very unlikely, but not impossible) could cross-wire a pending
-# entry. Deliberately left unfixed for now — the routing fix (v3 PR 2) matters
-# far more than this edge case, and instance-scoping this map would need every
-# import webhook to also identify which instance sent it, which Sonarr/Radarr
-# don't provide directly. Revisit if it ever actually bites someone.
 _PENDING_IMPORTS: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+_PENDING_MOVIE_IMPORTS: Dict[int, Dict[str, Any]] = {}
+_EXTRA_IMPORTS: dict[tuple[str, int], dict] = {}
+
+
+def pending_imports(service: str, instance: int) -> dict:
+    if instance == 0:
+        return _PENDING_MOVIE_IMPORTS if service == "radarr" else _PENDING_IMPORTS
+    return _EXTRA_IMPORTS.setdefault((service, instance), {})
+
+
+def _pending_stores(service: str):
+    yield 0, pending_imports(service, 0)
+    for (kind, index), store in _EXTRA_IMPORTS.items():
+        if kind == service:
+            yield index, store
+
+
+def _import_store(service: str, instance: Optional[int], keys: list) -> dict:
+    """A legacy callback can only confirm pending imports from one library."""
+    if instance is not None:
+        return pending_imports(service, instance)
+
+    matches = [store for _, store in _pending_stores(service) if not store.keys().isdisjoint(keys)]
+    if len(matches) > 1:
+        log.warning("Import matches multiple instances. Use /webhook/%s/<instance> for each server.", service)
+        return {}
+    return matches[0] if matches else {}
+
 
 # Multi-instance 4K ambiguity: issues waiting on the reporter to say which
 # library ("4k" or "standard") their report is about, keyed by issue_id ->
@@ -396,7 +413,7 @@ _PENDING_IMPORTS: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
 _PENDING_INSTANCE_CLARIFICATION: Dict[int, Dict[str, Any]] = {}
 
 def _register_pending_import(series_id: int, season: int, episode: int,
-                             issue_id: int, title: str) -> bool:
+                             issue_id: int, title: str, instance: int = 0) -> bool:
     """Arm an issue to be closed when Sonarr imports (series_id, season, episode).
 
     Returns True if this is the first issue waiting on that episode (the caller
@@ -405,9 +422,10 @@ def _register_pending_import(series_id: int, season: int, episode: int,
     download — just merge this issue_id; all waiting issues close on the import).
     """
     key = (series_id, season, episode)
-    existing = _PENDING_IMPORTS.get(key)
+    store = pending_imports("sonarr", instance)
+    existing = store.get(key)
     if existing is None:
-        _PENDING_IMPORTS[key] = {"issue_ids": {issue_id}, "title": title}
+        store[key] = {"issue_ids": {issue_id}, "title": title}
         fresh = True
     else:
         existing["issue_ids"].add(issue_id)
@@ -415,7 +433,7 @@ def _register_pending_import(series_id: int, season: int, episode: int,
     log.info("Awaiting Sonarr import to confirm issue %s (%s S%02dE%02d) — %s; %d episode(s) pending",
              issue_id, title, season, episode,
              "new remediation" if fresh else "merged into in-flight remediation",
-             len(_PENDING_IMPORTS))
+             len(store))
     return fresh
 
 # CONFIRM_REPLACEMENT_IMPORT for a season or multi-episode fix: one issue has to
@@ -431,7 +449,7 @@ def _register_pending_import(series_id: int, season: int, episode: int,
 _PENDING_IMPORT_GROUPS: Dict[int, Dict[str, Any]] = {}
 
 def _register_pending_import_group(series_id: int, season: int, episodes: List[int],
-                                    issue_id: int, title: str, label: str) -> List[int]:
+                                    issue_id: int, title: str, label: str, instance: int = 0) -> List[int]:
     """Arm an issue to be closed only once every one of `episodes` has
     imported — the season/multi-episode counterpart to
     _register_pending_import. Each individual episode still shares
@@ -445,12 +463,13 @@ def _register_pending_import_group(series_id: int, season: int, episodes: List[i
     """
     fresh: List[int] = []
     remaining: set = set()
+    store = pending_imports("sonarr", instance)
     for ep in episodes:
         key = (series_id, season, ep)
         remaining.add(key)
-        existing = _PENDING_IMPORTS.get(key)
+        existing = store.get(key)
         if existing is None:
-            _PENDING_IMPORTS[key] = {"issue_ids": {issue_id}, "title": title}
+            store[key] = {"issue_ids": {issue_id}, "title": title}
             fresh.append(ep)
         else:
             existing["issue_ids"].add(issue_id)
@@ -472,31 +491,34 @@ def _sonarr_import_keys(payload: Dict[str, Any]) -> List[Tuple[int, int, int]]:
     if (payload.get("eventType") or "") != "Download":
         return []
     series = payload.get("series") or {}
-    sid = series.get("id")
-    if not isinstance(sid, int):
+    sid = series.get("id") if isinstance(series, dict) else None
+    if type(sid) is not int or sid < 1:
         return []
     keys: List[Tuple[int, int, int]] = []
-    for ep in (payload.get("episodes") or []):
+    episodes = payload.get("episodes")
+    if not isinstance(episodes, list):
+        return []
+    for ep in episodes:
+        if not isinstance(ep, dict):
+            continue
         s = ep.get("seasonNumber")
         e = ep.get("episodeNumber")
-        if isinstance(s, int) and isinstance(e, int):
+        if type(s) is int and type(e) is int:
             keys.append((sid, s, e))
     return keys
 
-# CONFIRM_REPLACEMENT_IMPORT (movies): issues awaiting a Radarr "On Import" webhook.
-# Keyed by radarr movie_id -> {"issue_ids": set, "title": str}. In-memory, best-effort.
-_PENDING_MOVIE_IMPORTS: Dict[int, Dict[str, Any]] = {}
 
-def _register_pending_movie_import(movie_id: int, issue_id: int, title: str) -> bool:
+def _register_pending_movie_import(movie_id: int, issue_id: int, title: str, instance: int = 0) -> bool:
     """Arm an issue to be closed when Radarr imports movie_id.
 
     Returns True if this is the first issue waiting on that movie (caller should
     delete + re-search), False if a remediation is already in flight (caller should
     skip delete/search and just attach this issue_id to the existing entry).
     """
-    existing = _PENDING_MOVIE_IMPORTS.get(movie_id)
+    store = pending_imports("radarr", instance)
+    existing = store.get(movie_id)
     if existing is None:
-        _PENDING_MOVIE_IMPORTS[movie_id] = {"issue_ids": {issue_id}, "title": title}
+        store[movie_id] = {"issue_ids": {issue_id}, "title": title}
         fresh = True
     else:
         existing["issue_ids"].add(issue_id)
@@ -504,7 +526,7 @@ def _register_pending_movie_import(movie_id: int, issue_id: int, title: str) -> 
     log.info("Awaiting Radarr import to confirm issue %s (%s) — %s; %d movie(s) pending",
              issue_id, title,
              "new remediation" if fresh else "merged into in-flight remediation",
-             len(_PENDING_MOVIE_IMPORTS))
+             len(store))
     return fresh
 
 def _radarr_import_movie_id(payload: Dict[str, Any]) -> Optional[int]:
@@ -517,8 +539,8 @@ def _radarr_import_movie_id(payload: Dict[str, Any]) -> Optional[int]:
     if (payload.get("eventType") or "") != "Download":
         return None
     movie = payload.get("movie") or {}
-    mid = movie.get("id")
-    if not isinstance(mid, int) or isinstance(mid, bool):
+    mid = movie.get("id") if isinstance(movie, dict) else None
+    if type(mid) is not int or mid < 1:
         return None
     return mid
 
@@ -787,8 +809,8 @@ async def _handle_movie(issue_id: int, movie: Dict[str, Any], bucket: str, insta
     # Confirm-import mode applies only to replace buckets (audio/video/subtitle/wrong).
     # Bazarr-handled subtitle fixes always close at action time.
     confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
-    already_pending = confirm and movie_id in _PENDING_MOVIE_IMPORTS
-    media_key = ("movie", movie_id)
+    already_pending = confirm and movie_id in pending_imports("radarr", instance)
+    media_key = ("movie", instance, movie_id)
 
     # Delete + re-search unless a remediation for this movie is already in flight,
     # or one already ran and resolved recently (the media-level cooldown below) —
@@ -816,7 +838,7 @@ async def _handle_movie(issue_id: int, movie: Dict[str, Any], bucket: str, insta
     # The Radarr "On Import" webhook (handle_radarr_import) finalizes it once the
     # replacement is actually on disk.
     if confirm:
-        _register_pending_movie_import(movie_id, issue_id, title)
+        _register_pending_movie_import(movie_id, issue_id, title, instance)
         if COMMENT_ON_ACTION:
             msg = MSG_MOVIE_SEARCHING.format(title=title)
             await jelly_comment(issue_id, f"{PREFIX} {msg}")
@@ -874,7 +896,7 @@ async def _handle_tv_specific_episodes(issue_id: int, series: Dict[str, Any], se
     # subtitle/wrong) — see _handle_tv's identical comment for why.
     confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
     if confirm:
-        _register_pending_import_group(series_id, season, [e for e, _ in handled_eps], issue_id, title, label)
+        _register_pending_import_group(series_id, season, [e for e, _ in handled_eps], issue_id, title, label, instance)
 
     if bucket in ("audio", "video", "subtitle", "wrong"):
         # Blocklist all reported episodes in ONE pass before deleting: episodes from
@@ -953,7 +975,7 @@ async def _handle_tv_season(issue_id: int, series: Dict[str, Any], season: int, 
     if confirm:
         episode_nums = await S.get_episode_numbers_with_files_for_season(series_id, season, instance=instance)
         if episode_nums:
-            _register_pending_import_group(series_id, season, episode_nums, issue_id, title, label)
+            _register_pending_import_group(series_id, season, episode_nums, issue_id, title, label, instance)
         else:
             log.info("No episode files in Sonarr for series %s season %s; nothing to confirm-wait on", series_id, season)
             confirm = False
@@ -1025,8 +1047,8 @@ async def _handle_tv(issue_id: int, series: Dict[str, Any], season: int, episode
     # NB Bazarr-handled subtitle fixes return early above and always close at action
     # time (a Bazarr search produces no Sonarr import to wait for).
     confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
-    already_pending = confirm and (series_id, season, episode) in _PENDING_IMPORTS
-    media_key = ("tv", series_id, season, episode)
+    already_pending = confirm and (series_id, season, episode) in pending_imports("sonarr", instance)
+    media_key = ("tv", instance, series_id, season, episode)
 
     # Delete + re-search — unless a remediation for this exact episode is already in
     # flight (same download in progress; re-deleting it would be wasteful, so we
@@ -1057,7 +1079,7 @@ async def _handle_tv(issue_id: int, series: Dict[str, Any], season: int, episode
     # pending and post an interim comment; the Sonarr "On Import" webhook
     # (handle_sonarr_import) finalizes it once the replacement is actually on disk.
     if confirm:
-        _register_pending_import(series_id, season, episode, issue_id, title)
+        _register_pending_import(series_id, season, episode, issue_id, title, instance)
         if COMMENT_ON_ACTION:
             msg = MSG_TV_SEARCHING.format(title=title, season=season, episode=episode)
             await jelly_comment(issue_id, f"{PREFIX} {msg}")
@@ -1074,7 +1096,7 @@ async def _handle_tv(issue_id: int, series: Dict[str, Any], season: int, episode
 
     await notify(f"Remediarr - TV", f"{title} S{season:02d}E{episode:02d}: fixed")
 
-async def handle_sonarr_import(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def handle_sonarr_import(payload: Dict[str, Any], instance: Optional[int] = None) -> Dict[str, Any]:
     """Sonarr "On Import" webhook entry (POST /webhook/sonarr).
 
     Only acts when CONFIRM_REPLACEMENT_IMPORT armed an issue: matches the imported
@@ -1085,12 +1107,13 @@ async def handle_sonarr_import(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not keys:
         return {"ok": True, "detail": "ignored: not an import event"}
 
+    store = _import_store("sonarr", instance, keys)
     handled = 0
-    for key in keys:
+    for key in dict.fromkeys(keys):
         # Claim the entry atomically (pop) so a duplicate webhook — Sonarr fires
         # both "On Import" and "On Import Complete" for the same file — sees None
         # and no-ops instead of double-closing.
-        pending = _PENDING_IMPORTS.pop(key, None)
+        pending = store.pop(key, None)
         if not pending:
             continue
         _, season, episode = key
@@ -1143,7 +1166,7 @@ async def handle_sonarr_import(payload: Dict[str, Any]) -> Dict[str, Any]:
                             issue_id, title, season, episode, e)
                 failed.add(issue_id)
         if failed:
-            _PENDING_IMPORTS[key] = {"issue_ids": failed, "title": title}
+            store[key] = {"issue_ids": failed, "title": title}
         if len(failed) < len(issue_ids):
             await notify(f"Remediarr - TV", f"{title} S{season:02d}E{episode:02d}: replacement imported")
             handled += 1
@@ -1152,7 +1175,7 @@ async def handle_sonarr_import(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": True, "detail": f"import handled: {handled}"}
     return {"ok": True, "detail": "ignored: no pending issue for this import"}
 
-async def handle_radarr_import(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def handle_radarr_import(payload: Dict[str, Any], instance: Optional[int] = None) -> Dict[str, Any]:
     """Radarr "On Import" webhook entry (POST /webhook/radarr).
 
     Only acts when CONFIRM_REPLACEMENT_IMPORT armed an issue: matches the imported
@@ -1163,7 +1186,8 @@ async def handle_radarr_import(payload: Dict[str, Any]) -> Dict[str, Any]:
     if movie_id is None:
         return {"ok": True, "detail": "ignored: not an import event"}
 
-    pending = _PENDING_MOVIE_IMPORTS.pop(movie_id, None)
+    store = _import_store("radarr", instance, [movie_id])
+    pending = store.pop(movie_id, None)
     if not pending:
         return {"ok": True, "detail": "ignored: no pending issue for this import"}
 
@@ -1185,7 +1209,7 @@ async def handle_radarr_import(payload: Dict[str, Any]) -> Dict[str, Any]:
             failed.add(issue_id)
 
     if failed:
-        _PENDING_MOVIE_IMPORTS[movie_id] = {"issue_ids": failed, "title": title}
+        store[movie_id] = {"issue_ids": failed, "title": title}
     if len(failed) < len(issue_ids):
         await notify("Remediarr - Movie", f"{title}: replacement imported")
         return {"ok": True, "detail": "import handled"}
@@ -1346,6 +1370,14 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
     # Cooldown guard
     if _under_cooldown(issue_id):
         return {"ok": True, "detail": "ignored: cooldown"}
+
+    # A later reply must not move a pending issue to another library.
+    if cfg.CONFIRM_REPLACEMENT_IMPORT:
+        service = "radarr" if media_type == "movie" else "sonarr"
+        for index, store in _pending_stores(service):
+            if index != instance and any(issue_id in entry["issue_ids"] for entry in store.values()):
+                log.warning("Issue %s is already waiting for %s instance %s", issue_id, service, index)
+                return {"ok": True, "detail": "ignored: awaiting import on another instance"}
 
     # === MOVIES ===
     if media_type == "movie":
