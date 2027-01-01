@@ -46,14 +46,14 @@ def _verify_header(req: Request) -> None:
 
     got = req.headers.get(name, "").strip()
     if not _eq(got, value):
-        log.warning("Webhook auth failed: header %s mismatch (got=%r)", name, got)
+        log.warning("Webhook auth failed: header %s mismatch", name)
         raise HTTPException(status_code=401, detail="Header check failed")
 
 
 @router.post("/webhook/jellyseerr")
 async def jellyseerr_webhook(
     req: Request,
-    x_jellyseerr_signature: str | None = Header(default=None, convert_underscores=False),
+    x_jellyseerr_signature: str | None = Header(default=None),
 ):
     raw = await req.body()
 
