@@ -23,6 +23,24 @@ def test_quality_hint_detects_standard():
     assert H._quality_hint_from_text("standard version") == "standard"
 
 
+def test_quality_phrases_are_distinct_and_complete():
+    media = {"serviceId": 2, "serviceId4k": 9}
+    for text in ("non-4k", "non 4K", "non4k", "Non‑4K", "non-4 k", "non 4 k"):
+        assert H._resolve_instance_for_action(media, text) == (2, False)
+    for text in ("4k", "UHD", "4 K", "2160p"):
+        assert H._resolve_instance_for_action(media, text) == (9, False)
+    for text in ("non-4K and 4K", "UHD but the 1080p copy too", "24kHz audio"):
+        assert H._resolve_instance_for_action(media, text) == (None, True)
+
+
+def test_custom_quality_keywords(monkeypatch):
+    monkeypatch.setattr(H, "QUALITY_STANDARD_KEYWORDS", {"2k+", "cinema"})
+    monkeypatch.setattr(H, "QUALITY_4K_KEYWORDS", {"4k", "cinema"})
+    assert H._quality_hint_from_text("The new 2K+ copy is broken") == "standard"
+    assert H._quality_hint_from_text("cinema") is None
+    assert H._quality_hint_from_text("non-4K") is None
+
+
 def test_quality_hint_none_when_absent():
     assert H._quality_hint_from_text("wrong movie") is None
     assert H._quality_hint_from_text("") is None

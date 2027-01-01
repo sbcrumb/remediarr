@@ -68,19 +68,31 @@ def _resolve_instance(media: Dict[str, Any]) -> int:
 # carries nothing 4K-specific at all — see PROJECT.md's v3 notes).
 QUALITY_4K_KEYWORDS_ENV = "QUALITY_4K_KEYWORDS"
 QUALITY_STANDARD_KEYWORDS_ENV = "QUALITY_STANDARD_KEYWORDS"
+_NON_4K = {"non-4k", "non 4k", "non4k", "non-4 k", "non 4 k"}
+
+
+def _normalise(text: str) -> str:
+    text = " ".join(text.casefold().split()).replace("’", "'")
+    return re.sub(r"[‐‑–—]", "-", text)
 
 
 def _quality_hint_from_text(text: str) -> Optional[str]:
     """Scan free text (typically the reporter's own comment) for an explicit
-    quality signal. Returns "4k", "standard", or None if neither is present."""
+    quality signal. Returns "4k", "standard", or None if the choice is unclear."""
     if not text:
         return None
-    t = text.lower()
-    if any(kw in t for kw in QUALITY_4K_KEYWORDS):
-        return "4k"
-    if any(kw in t for kw in QUALITY_STANDARD_KEYWORDS):
-        return "standard"
-    return None
+    standard = {_normalise(word) for word in QUALITY_STANDARD_KEYWORDS if word.strip()}
+    ultra = {_normalise(word) for word in QUALITY_4K_KEYWORDS if word.strip()}
+    configured = standard | ultra
+
+    # Match the whole phrase first, even if a custom list disables "non-4K".
+    # Otherwise the "4K" inside it could select the wrong library.
+    words = sorted(configured | _NON_4K, key=len, reverse=True)
+    pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, words)) + r")(?!\w)")
+    matches = set(pattern.findall(_normalise(text)))
+    if not matches or matches - configured or (matches & standard and matches & ultra):
+        return None
+    return "standard" if matches & standard else "4k"
 
 
 def _resolve_instance_for_action(media: Dict[str, Any], reporter_text: str) -> Tuple[Optional[int], bool]:
@@ -133,9 +145,9 @@ MOV_SUBS = set(_csv("MOVIE_SUBTITLE_KEYWORDS") or ["missing subs", "no subtitles
 MOV_OTHER = set(_csv("MOVIE_OTHER_KEYWORDS") or ["buffering", "playback error", "corrupt file"])
 MOV_WRONG = set(_csv("MOVIE_WRONG_KEYWORDS") or ["not the right movie", "wrong movie", "incorrect movie"])
 QUALITY_4K_KEYWORDS = set(_csv(QUALITY_4K_KEYWORDS_ENV) or ["4k", "4 k", "uhd", "2160p"])
-QUALITY_STANDARD_KEYWORDS = set(_csv(QUALITY_STANDARD_KEYWORDS_ENV) or [
-    "1080p", "1080", "standard", "regular", "non-4k", "non 4k", "sd version", "normal quality",
-])
+QUALITY_STANDARD_KEYWORDS = set(_csv(QUALITY_STANDARD_KEYWORDS_ENV) or (
+    _NON_4K | {"1080p", "1080", "standard", "regular", "sd version", "normal quality"}
+))
 
 def _bucket_for(text: str, media_type: Optional[str]) -> Optional[str]:
     if not text:
