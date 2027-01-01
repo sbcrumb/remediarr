@@ -1,17 +1,17 @@
 # Remediarr
 
-**Automated issue resolution for Jellyseerr/Seerr via Sonarr & Radarr webhooks**
+**Automated issue resolution for Seerr via Sonarr & Radarr webhooks**
 
 > ⚠️ **Work in Progress**: Remediarr is under active development. Configuration options, API endpoints, and behavior may change between versions. Please check the changelog and update your configuration when upgrading. Feedback and bug reports are welcome!
 
-Remediarr is a webhook service that automatically fixes common media issues reported through Jellyseerr or Seerr (they share the same API, so both are supported). When users report problems like "no audio" or "wrong movie", Remediarr detects the keywords, deletes problematic files, triggers new downloads, and closes the issue—all without manual intervention.
+Remediarr is a webhook service that automatically fixes common media issues reported through Seerr (formerly Jellyseerr, which still works). When users report problems like "no audio" or "wrong movie", Remediarr detects the keywords, deletes problematic files, triggers new downloads, and closes the issue—all without manual intervention.
 
 ## Features
 
 - Jellyseerr and Seerr both work out of the box — same API, so `SEERR_URL`/`SEERR_API_KEY` covers either one.
 - Point Seerr at more than one Sonarr/Radarr (a separate strm library, a 4K instance, etc.) and Remediarr routes each fix to the right one automatically once the instances are configured.
 - Handles audio, video, subtitle, and wrong-movie/wrong-episode issues for both movies and TV, with season/episode detection.
-- Recognizes issue types from the comment text, or — if you turn on `ISSUE_TYPE_AS_BUCKET` — just uses the Jellyseerr/Seerr issue **Type** and skips keyword matching entirely.
+- Recognizes issue types from the comment text, or — if you turn on `ISSUE_TYPE_AS_BUCKET` — just uses the Seerr issue **Type** and skips keyword matching entirely.
 - Can hold an issue open until Sonarr actually confirms the replacement imported (`CONFIRM_REPLACEMENT_IMPORT`) instead of closing optimistically.
 - Suggests the right keywords when a user's comment doesn't match anything.
 - Won't process its own comments or already-resolved issues.
@@ -19,8 +19,8 @@ Remediarr is a webhook service that automatically fixes common media issues repo
 
 ## How It Works
 
-1. **User reports issue** in Jellyseerr: "no audio in S02E05"
-2. **Jellyseerr sends webhook** to Remediarr with issue details
+1. **User reports issue** in Seerr: "no audio in S02E05"
+2. **Seerr sends webhook** to Remediarr with issue details
 3. **Remediarr processes** the comment, detects "audio" keyword
 4. **Finds the episode** in Sonarr using TVDB ID and season/episode
 5. **Deletes bad file** and triggers new download in Sonarr
@@ -85,9 +85,9 @@ docker run -d \
   ghcr.io/sbcrumb/remediarr:latest
 ```
 
-## Jellyseerr/Seerr Configuration
+## Seerr Configuration
 
-Configure webhooks in **Jellyseerr/Seerr → Settings → Notifications → Webhooks**:
+Configure webhooks in **Seerr → Settings → Notifications → Webhooks**:
 
 ### Webhook Settings
 - **Webhook URL**: `http://your-server:8189/webhook/jellyseerr`
@@ -135,8 +135,8 @@ Remediarr is configured entirely through environment variables. See the [complet
 | `SONARR_API_KEY` | Sonarr API key | `abc123...` |
 | `RADARR_URL` | Radarr base URL | `http://radarr:7878` |
 | `RADARR_API_KEY` | Radarr API key | `def456...` |
-| `SEERR_URL` | Jellyseerr/Seerr base URL (legacy `JELLYSEERR_URL` still works) | `http://seerr:5055` |
-| `SEERR_API_KEY` | Jellyseerr/Seerr API key (legacy `JELLYSEERR_API_KEY` still works) | `ghi789...` |
+| `SEERR_URL` | Seerr base URL (legacy `JELLYSEERR_URL` still works) | `http://seerr:5055` |
+| `SEERR_API_KEY` | Seerr API key (legacy `JELLYSEERR_API_KEY` still works) | `ghi789...` |
 
 ### Multiple Sonarr/Radarr Instances
 
@@ -165,7 +165,7 @@ Seerr supports pointing at more than one Sonarr/Radarr instance — a separate "
 | `BAZARR_API_KEY` | Bazarr API key | `jkl012...` |
 | `BAZARR_SUBTITLE_LANGUAGES` | Comma-separated ISO 639-1 language codes controlling which subtitle language(s) Bazarr searches for. | `en` |
 | `BAZARR_FORCE_REDOWNLOAD` | When `true`, deletes existing subtitles before searching so a bad/out-of-sync subtitle gets replaced instead of left in place. Default `false` (only searches when subtitles are missing). | `false` |
-| `ISSUE_TYPE_AS_BUCKET` | When `true`, the Jellyseerr/Seerr issue **Type** (Audio/Video/Subtitle/Other) drives the action and the **comment is ignored** — users can report an issue by type alone with no keywords required. Audio/Video/Subtitle → delete + re-search; Other → search only. The `*_KEYWORDS` lists are unused while this is on. Default `false`. | `false` |
+| `ISSUE_TYPE_AS_BUCKET` | When `true`, the Seerr issue **Type** (Audio/Video/Subtitle/Other) drives the action and the **comment is ignored** — users can report an issue by type alone with no keywords required. Audio/Video/Subtitle → delete + re-search; Other → search only. The `*_KEYWORDS` lists are unused while this is on. Default `false`. | `false` |
 | `CONFIRM_REPLACEMENT_IMPORT` | When `true`, Remediarr holds an issue open after triggering a re-download and only comments + closes once the replacement is confirmed imported. TV issues wait for Sonarr's On Import webhook; movie issues wait for Radarr's. If the download never lands, the issue stays open as a signal for manual follow-up. Requires the webhook setup below for each arr you want to confirm. Default `false`. | `false` |
 | `BLOCKLIST_ON_REPLACE` | When `true`, Remediarr marks the grab that produced the bad file as **failed** in Radarr/Sonarr before deleting it, which adds that release to the arr's **Blocklist**. The re-search then skips it instead of potentially grabbing the same broken release again. Blocklisting matches an exact release, not the content — a different upload of the same bad encode can still return. Entries stay until removed in *Activity → Blocklist*. Default `false`. | `false` |
 | `REMEDIARR_ISSUE_COOLDOWN_SEC` | Minimum seconds between remediation attempts on the same issue — protects against webhook loops/spam re-triggering the same fix. Default `90`. | `90` |
@@ -188,7 +188,7 @@ When `CONFIRM_REPLACEMENT_IMPORT` is enabled, Remediarr needs Sonarr to notify i
    - ✅ **On Import**
    - ✅ **On Upgrade**
    - ✅ **On Import Complete**
-5. If you have `WEBHOOK_HEADER_NAME` and `WEBHOOK_HEADER_VALUE` set, add the same header under **Advanced → Headers** in Sonarr. This is the only auth available on this endpoint — the HMAC secret used by Jellyseerr/Seerr does not apply here as Sonarr Connect does not support it.
+5. If you have `WEBHOOK_HEADER_NAME` and `WEBHOOK_HEADER_VALUE` set, add the same header under **Advanced → Headers** in Sonarr. This is the only auth available on this endpoint — the HMAC secret used by Seerr does not apply here as Sonarr Connect does not support it.
 6. Save and use the **Test** button to verify Sonarr can reach Remediarr.
 
 > **Note:** Remediarr must be running as a single worker. If you run multiple workers (e.g. `gunicorn --workers 2`), pending import state is not shared between them and issues may not close correctly.
@@ -297,21 +297,21 @@ APPRISE_URLS="discord://webhook_id/webhook_token;slack://hook_url"
 ### Common Issues
 
 **"Missing tvdbId/season/episode" error**
-- Ensure your Jellyseerr/Seerr webhook payload includes all the template variables
+- Ensure your Seerr webhook payload includes all the template variables
 - Check that the issue was reported with season/episode information
 
 **Issues not auto-closing**
-- Some Jellyseerr/Seerr versions don't support the close API endpoint
+- Some Seerr versions don't support the close API endpoint
 - Disable with `SEERR_CLOSE_ISSUES=false` if needed
 - Remediarr will still comment when actions are taken
 
 **Webhook loops**  
-- Only enable "Issue Reported" in Jellyseerr/Seerr webhook settings
+- Only enable "Issue Reported" in Seerr webhook settings
 - Don't enable "Issue Comment" or other event types
 
 **Files not found in Sonarr/Radarr**
 - Verify the content exists in your *arr apps
-- Check that TVDB/TMDB IDs match between Jellyseerr/Seerr and your *arr apps
+- Check that TVDB/TMDB IDs match between Seerr and your *arr apps
 - If you run multiple instances, confirm the content actually lives on the instance Seerr thinks it does (see [Multiple Sonarr/Radarr Instances](#multiple-sonarrradarr-instances))
 
 **Issue left open with a comment about an unconfigured instance**
