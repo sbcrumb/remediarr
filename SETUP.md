@@ -6,7 +6,7 @@ This guide walks you through setting up Remediarr step-by-step.
 
 Before setting up Remediarr, ensure you have:
 
-- **Jellyseerr** or **Seerr** running and configured (they share the same API, so either works)
+- **Seerr** running and configured (Jellyseerr works too, same API)
 - **Sonarr** running with TV shows imported
 - **Radarr** running with movies imported  
 - **Docker** or **Python 3.11+** installed
@@ -24,8 +24,8 @@ Before setting up Remediarr, ensure you have:
 2. Go to **Settings → General → Security**
 3. Copy the **API Key**
 
-### Jellyseerr / Seerr API Key
-1. Open your Jellyseerr or Seerr web interface
+### Seerr API Key
+1. Open your Seerr web interface
 2. Go to **Settings → General**
 3. Copy the **API Key** (generate one if needed)
 
@@ -79,9 +79,9 @@ SEERR_API_KEY=your-seerr-api-key-here
 LOG_LEVEL=DEBUG
 ```
 
-## Step 3: Configure Jellyseerr/Seerr Webhook
+## Step 3: Configure Seerr Webhook
 
-1. Open Jellyseerr/Seerr → **Settings → Notifications → Webhooks**
+1. Open Seerr → **Settings → Notifications → Webhooks**
 2. Click **Add Webhook**
 3. Configure:
 
@@ -133,7 +133,7 @@ You should see all services as "healthy".
 
 ### 2. Test with a Real Issue
 
-1. Find a TV episode or movie in Jellyseerr
+1. Find a TV episode or movie in Seerr
 2. Report an issue with one of these test comments:
    - "no audio in this episode"
    - "video glitch in this movie"  
@@ -149,7 +149,7 @@ You should see all services as "healthy".
    - Keywords detected
    - Files deleted from Sonarr/Radarr
    - New download triggered
-   - Comment posted in Jellyseerr
+   - Comment posted in Seerr
    - Issue closed
 
 ## Step 5: Customize (Optional)
@@ -160,7 +160,7 @@ Add webhook authentication:
 WEBHOOK_SHARED_SECRET=your-secret-key-here
 ```
 
-Then add the same secret in Jellyseerr webhook settings.
+Then add the same secret in Seerr webhook settings.
 
 ### Notifications
 Enable Gotify notifications:
@@ -186,7 +186,7 @@ MOVIE_WRONG_KEYWORDS=wrong movie,incorrect film,not the right one
 - Ensure network connectivity between services
 
 **"Missing tvdbId/season/episode" errors**  
-- Verify the JSON payload in Jellyseerr matches exactly
+- Verify the JSON payload in Seerr matches exactly
 - Ensure issues are reported with season/episode info
 - Check that TV shows exist in Sonarr with correct TVDB IDs
 
