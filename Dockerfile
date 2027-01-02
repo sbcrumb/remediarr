@@ -1,15 +1,14 @@
-FROM python:3.11-slim
+FROM python:3.11.18-alpine3.25@sha256:66efe2080936ef8bc36355278e0df15159d1287a020af34176d0079e9b8d4586
 WORKDIR /app
 
-# System deps (curl for healthcheck/debug)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    git \
-    && rm -rf /var/lib/apt/lists/*
+# System deps (curl for healthcheck/debug, git for runtime version/repo checks)
+RUN apk add --no-cache curl git \
+    && apk upgrade --no-cache busybox ssl_client sqlite-libs  # security fixes newer than the base image
 
 # ---- Dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir pip==26.3.1 setuptools==84.2.1 wheel==0.48.0 packaging==26.4 jaraco.context==6.1.2 backports.tarfile==1.2.0 \
+    && pip install --no-cache-dir -r requirements.txt
 
 # ---- App code
 COPY app ./app
