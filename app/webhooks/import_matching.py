@@ -76,7 +76,10 @@ async def match_instance(service: str, payload: dict, instance: int | None, cata
 
 # On Import and On Import Complete may describe the same file. One season
 # pack can cover many episodes, and a later re-grab can reuse the torrent hash.
+_RECENT_SECONDS = 3600
+_RECENT_LIMIT = 4096
 _recent = OrderedDict()
+_pending_closures = OrderedDict()
 
 
 def delivery_ids(payload: dict, service: str, instance: int, key) -> list[tuple]:
@@ -94,12 +97,42 @@ def delivery_ids(payload: dict, service: str, instance: int, key) -> list[tuple]
 
 
 def remember(deliveries: list[tuple]) -> None:
+    now = monotonic()
     for delivery in deliveries:
-        _recent[delivery] = monotonic()
-        if len(_recent) > 4096:
+        _recent[delivery] = now
+        _recent.move_to_end(delivery)
+        if len(_recent) > _RECENT_LIMIT:
             _recent.popitem(last=False)
 
 
 def already_handled(deliveries: list[tuple]) -> bool:
-    cutoff = monotonic() - 3600
+    cutoff = monotonic() - _RECENT_SECONDS
     return any(_recent.get(token, float("-inf")) > cutoff for token in deliveries)
+
+
+def defer_close(issue_id: int, deliveries: list[tuple], catalogue_id: int | None) -> None:
+    # Without a file or download ID we can't distinguish a retry from a new import.
+    if deliveries:
+        _pending_closures[issue_id] = (monotonic(), deliveries, catalogue_id)
+        if len(_pending_closures) > _RECENT_LIMIT:
+            _pending_closures.popitem(last=False)
+
+
+def cancel_close(issue_id: int) -> None:
+    _pending_closures.pop(issue_id, None)
+
+
+def close_retries(service: str, payload: dict, keys: list, catalogue_id: int | None) -> dict[int, dict[int, list[tuple]]]:
+    """Find duplicate deliveries. The caller still has to verify the sending instance."""
+    matches: dict[int, dict[int, list[tuple]]] = {}
+    cutoff = monotonic() - _RECENT_SECONDS
+    for issue_id, (recorded, original, expected) in list(_pending_closures.items()):
+        if recorded <= cutoff:
+            cancel_close(issue_id)
+            continue
+        sender, index, key, _ = original[0]
+        if sender != service or key not in keys or (catalogue_id and expected and catalogue_id != expected):
+            continue
+        if not set(original).isdisjoint(delivery_ids(payload, service, index, key)):
+            matches.setdefault(index, {})[issue_id] = original
+    return matches

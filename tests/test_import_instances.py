@@ -36,6 +36,7 @@ def register(service, issue, instance=0, title=None, catalogue_id=None):
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(import_matching, "_recent", OrderedDict())
+    monkeypatch.setattr(import_matching, "_pending_closures", OrderedDict())
     for key in ("_PENDING_IMPORTS", "_PENDING_MOVIE_IMPORTS", "_PENDING_IMPORT_GROUPS", "_EXTRA_IMPORTS",
                 "_PENDING_INSTANCE_CLARIFICATION", "_COOLDOWN", "_MEDIA_COOLDOWN"):
         monkeypatch.setattr(H, key, {})
@@ -190,8 +191,31 @@ class TestImportConfirmation:
         body = IMPORTED if kind == "movie" else {**episodes(1, 3), "episodeFile": {"id": 99}, "downloadId": "abc"}
         monkeypatch.setattr(H, "COMMENT_ON_ACTION", True)
         monkeypatch.setattr(H, "jelly_close", AsyncMock(side_effect=[False, True]))
-        post(f"{service}/1", body, repeat=3, closed=[101, 101])
+        post(f"{service}/1", body, closed=[101])
+        assert not H.pending_imports(service, 1)
+        assert not H._PENDING_IMPORT_GROUPS
+        notifications = H.notify.await_count
+        post(f"{service}/1", body, repeat=2, closed=[101, 101])
         H.jelly_comment.assert_awaited_once()
+        assert H.notify.await_count == notifications
+
+    def test_close_retry_requires_the_original_import(self, post, monkeypatch):
+        register("radarr", 101, 1, catalogue_id=500)
+        register("radarr", 102, 1, catalogue_id=500)
+        monkeypatch.setattr(H, "jelly_close", AsyncMock(side_effect=[False, True, True]))
+        post("radarr/1", IMPORTED, closed=[101, 102])
+        post("radarr/0", IMPORTED, closed=[101, 102])
+        post("radarr/1", IMPORTED, movie={"id": 12, "tmdbId": 501}, closed=[101, 102])
+        post("radarr/1", IMPORTED, movieFile={"id": 100}, closed=[101, 102])
+        post("radarr", IMPORTED, applicationUrl="https://uhd", repeat=2, closed=[101, 102, 101])
+
+    def test_close_retry_expires_with_the_import(self, post, monkeypatch):
+        register("sonarr", 101)
+        monkeypatch.setattr(H, "jelly_close", AsyncMock(return_value=False))
+        post("sonarr/0", episodes(1), downloadId="pack", closed=[101])
+        later = import_matching.monotonic() + 3601
+        monkeypatch.setattr(import_matching, "monotonic", lambda: later)
+        post("sonarr/0", episodes(1), downloadId="pack", closed=[101])
 
 
 class TestMovieReports:
@@ -212,6 +236,27 @@ class TestMovieReports:
         post("radarr", MOVIE, closed=[])
         post("radarr/1", MOVIE, repeat=2, closed=[102, 103])
         post("radarr/0", MOVIE, closed=[102, 103, 101])
+
+    @pytest.mark.parametrize("evict", [False, True])
+    def test_failed_close_does_not_block_a_new_search(self, post, monkeypatch, evict):
+        monkeypatch.setattr(H, "jelly_close", AsyncMock(side_effect=[False, True, True]))
+        asyncio.run(H._handle_movie(101, MOVIE["movie"], "video", instance=1))
+        post("radarr/1", IMPORTED, closed=[101])
+        if evict:
+            import_matching._recent.clear()
+        H._MEDIA_COOLDOWN.clear()
+        asyncio.run(H._handle_movie(102, MOVIE["movie"], "video", instance=1))
+        assert H.R.trigger_search_movie.await_args_list == [call(12, instance=1)] * 2
+        post("radarr/1", IMPORTED, repeat=2, closed=[101, 101])
+        post("radarr/1", IMPORTED, movieFile={"id": 100}, closed=[101, 101, 102])
+
+    @pytest.mark.parametrize("notice", ["ISSUE_RESOLVED", "ISSUE_REOPENED"])
+    def test_issue_status_cancels_close_retry(self, post, monkeypatch, notice):
+        register("radarr", 101, 1)
+        monkeypatch.setattr(H, "jelly_close", AsyncMock(return_value=False))
+        post("radarr/1", IMPORTED, closed=[101])
+        post("jellyseerr", REPORT, notification_type=notice, closed=[101])
+        post("radarr/1", IMPORTED, closed=[101])
 
     def test_reply_cannot_move_pending_issue_to_another_server(self, post):
         register("radarr", 101)
@@ -296,6 +341,29 @@ class TestEpisodeReports:
         assert H._parse_episode_list_from_text("S01E01, episodes 1 and 3, 4K", 1) == [1, 3]
         with pytest.raises(ValueError):
             H._parse_episode_list_from_text("S02E03", 1)
+
+    @pytest.mark.parametrize("comments", [True, False])
+    def test_whole_season_on_cooldown(self, monkeypatch, comments):
+        monkeypatch.setattr(H, "COMMENT_ON_ACTION", comments)
+        for ep in (1, 3):
+            H._bump_media_cooldown(("tv", 1, 12, 1, ep))
+        asyncio.run(H._handle_tv_season(101, SERIES, 1, "audio", instance=1))
+        if comments:
+            H.jelly_comment.assert_awaited_once()
+            issue, message = H.jelly_comment.await_args.args
+            assert issue == 101 and "Series S01" in message and "cooldown" in message
+        else:
+            H.jelly_comment.assert_not_awaited()
+        H.jelly_close.assert_not_awaited()
+        H.S.trigger_episode_search.assert_not_awaited()
+        H.S.trigger_season_search.assert_not_awaited()
+
+    def test_cooldown_does_not_count_missing_episodes(self, monkeypatch):
+        monkeypatch.setattr(H, "COMMENT_ON_ACTION", True)
+        H._bump_media_cooldown(("tv", 1, 12, 1, 1))
+        asyncio.run(H._handle_tv_specific_episodes(101, SERIES, 1, [1, 2], "audio", instance=1))
+        H.jelly_comment.assert_not_awaited()
+        H.S.trigger_episode_search.assert_not_awaited()
 
     def test_overlapping_reports_only_replace_fresh_episodes(self, sonarr, post):
         asyncio.run(H._handle_tv_specific_episodes(101, SERIES, 1, [1], "audio", instance=1))

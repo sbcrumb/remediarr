@@ -390,6 +390,7 @@ def _pending_stores(service: str):
 
 def _withdraw_issue(issue_id: int) -> None:
     """Remove just this report, keeping other reports for the same files."""
+    import_matching.cancel_close(issue_id)
     _PENDING_IMPORT_GROUPS.pop(issue_id, None)
     for store in (_PENDING_IMPORTS, _PENDING_MOVIE_IMPORTS, *_EXTRA_IMPORTS.values()):
         for key, entry in list(store.items()):
@@ -417,6 +418,7 @@ def _register_pending_import(series_id: int, season: int, episode: int,
     already in flight (the caller should NOT re-delete/re-search the in-progress
     download — just merge this issue_id; all waiting issues close on the import).
     """
+    import_matching.cancel_close(issue_id)
     key = (series_id, season, episode)
     store = pending_imports("sonarr", instance)
     existing = store.get(key)
@@ -458,6 +460,7 @@ def _register_pending_import_group(series_id: int, season: int, episodes: List[i
     remediated by another in-flight issue is merged into that work instead
     of being re-deleted.
     """
+    import_matching.cancel_close(issue_id)
     fresh: List[int] = []
     remaining: set = set()
     store = pending_imports("sonarr", instance)
@@ -513,6 +516,7 @@ def _register_pending_movie_import(movie_id: int, issue_id: int, title: str, ins
     delete + re-search), False if a remediation is already in flight (caller should
     skip delete/search and just attach this issue_id to the existing entry).
     """
+    import_matching.cancel_close(issue_id)
     store = pending_imports("radarr", instance)
     existing = store.get(movie_id)
     if existing is None:
@@ -875,17 +879,26 @@ async def _handle_tv_specific_episodes(issue_id: int, series: Dict[str, Any], se
     confirm = cfg.CONFIRM_REPLACEMENT_IMPORT and bucket in ("audio", "video", "subtitle", "wrong")
     store = pending_imports("sonarr", instance) if confirm else {}
     handled_eps: Dict[int, List[int]] = {}
+    on_cooldown = 0
     for ep_num in episodes:
         if (series_id, season, ep_num) in store:
             handled_eps[ep_num] = []
             continue
         if confirm and _under_media_cooldown(("tv", instance, series_id, season, ep_num)):
+            on_cooldown += 1
             continue
         ep_ids = await S.episode_ids_for(series_id, season, ep_num, instance=instance)
         if not ep_ids:
             log.info("No episode file in Sonarr for S%02dE%02d, skipping", season, ep_num)
             continue
         handled_eps[ep_num] = ep_ids
+
+    if episodes and on_cooldown == len(episodes):
+        if COMMENT_ON_ACTION:
+            msg = (f"{title} S{season:02d}: I recently started a replacement search for these episodes. "
+                   "If they're still broken, comment again after the cooldown ends.")
+            await jelly_comment(issue_id, f"{PREFIX} {msg}")
+        return
 
     if not handled_eps:
         log.info("No matching episode files found in Sonarr for S%02d eps %s", season, episodes)
@@ -1122,19 +1135,28 @@ async def handle_radarr_import(payload: Dict[str, Any], instance: Optional[int] 
     return await _confirm_import("radarr", instance, payload, [movie_id] if movie_id else [])
 
 
+async def _close_imported_issue(issue_id: int) -> bool:
+    try:
+        return await jelly_close(issue_id)
+    except Exception as exc:
+        log.warning("Could not close issue %s after import: %s", issue_id, exc)
+        return False
+
+
 async def _confirm_import(service: str, instance: int | None, payload: dict, keys: list) -> dict:
     if not keys:
         return {"ok": True, "detail": "ignored: not an import event"}
-
-    # Most imports have nothing to do with an issue. Avoid network calls for them.
-    ignored = {"ok": True, "detail": "ignored: no pending issue for this import"}
-    if all(store.keys().isdisjoint(keys) for _, store in _pending_stores(service)):
-        return ignored
 
     movie = service == "radarr"
     catalogue_id = payload["movie"].get("tmdbId") if movie else payload["series"].get("tvdbId")
     if catalogue_id is not None and (type(catalogue_id) is not int or catalogue_id < 1):
         return {"ok": True, "detail": "ignored: invalid catalogue ID"}
+
+    # Most imports have nothing to do with an issue. Avoid network calls for them.
+    ignored = {"ok": True, "detail": "ignored: no pending issue for this import"}
+    retries = import_matching.close_retries(service, payload, keys, catalogue_id) if CLOSE_ISSUES else {}
+    if not retries and all(store.keys().isdisjoint(keys) for _, store in _pending_stores(service)):
+        return ignored
     index = await import_matching.match_instance(service, payload, instance, catalogue_id)
     if index is None:
         log.warning("Cannot identify %s sender. Check /webhook/%s/<instance> on each server.", service, service)
@@ -1142,6 +1164,14 @@ async def _confirm_import(service: str, instance: int | None, payload: dict, key
 
     store = pending_imports(service, index)
     handled = 0
+    for issue_id, original in retries.get(index, {}).items():
+        # A busy server can evict the delivery before the close retry expires.
+        if not import_matching.already_handled(original):
+            import_matching.remember(original)
+        if await _close_imported_issue(issue_id):
+            import_matching.cancel_close(issue_id)
+            handled += 1
+
     for key in dict.fromkeys(keys):
         entry = store.get(key)
         if not entry:
@@ -1150,7 +1180,7 @@ async def _confirm_import(service: str, instance: int | None, payload: dict, key
             log.warning("Ignoring %s[%s] import for %s with a different catalogue ID", service, index, key)
             continue
         deliveries = import_matching.delivery_ids(payload, service, index, key)
-        if import_matching.already_handled(deliveries):
+        if import_matching.already_handled(deliveries) and set(deliveries).isdisjoint(entry.get("retry_comment", ())):
             continue
         pending = store.pop(key)
         title = pending["title"]
@@ -1166,7 +1196,7 @@ async def _confirm_import(service: str, instance: int | None, payload: dict, key
                     continue
 
             try:
-                if COMMENT_ON_ACTION and issue_id not in pending.get("commented", set()):
+                if COMMENT_ON_ACTION:
                     if group:
                         msg = (f"{title} {group['label']}: replacement(s) downloaded and imported. "
                                "Closing this issue. If anything's still off, comment and I'll take another pass.")
@@ -1175,19 +1205,18 @@ async def _confirm_import(service: str, instance: int | None, payload: dict, key
                     else:
                         msg = MSG_TV_IMPORTED.format(title=title, season=key[1], episode=key[2])
                     await jelly_comment(issue_id, f"{PREFIX} {msg}")
-                    pending.setdefault("commented", set()).add(issue_id)
-                if CLOSE_ISSUES and not await jelly_close(issue_id):
-                    failed.add(issue_id)
-                    continue
-                _PENDING_IMPORT_GROUPS.pop(issue_id, None)
             except Exception as exc:
                 log.warning("Could not finalise issue %s on %s[%s]: %s", issue_id, service, index, exc)
                 failed.add(issue_id)
+                continue
 
-        # Keep failed closes available to a retried notification without
-        # repeating comments or closing any successful issues a second time.
+            _PENDING_IMPORT_GROUPS.pop(issue_id, None)
+            if CLOSE_ISSUES and not await _close_imported_issue(issue_id):
+                import_matching.defer_close(issue_id, deliveries, catalogue_id or pending.get("catalogue_id"))
+
         if failed:
-            store[key] = {**pending, "issue_ids": failed}
+            # A sibling issue may have a close retry for this same delivery.
+            store[key] = {**pending, "issue_ids": failed, "retry_comment": deliveries}
         else:
             import_matching.remember(deliveries)
         if len(failed) < len(pending["issue_ids"]):
@@ -1217,6 +1246,8 @@ async def handle_jellyseerr(payload: Dict[str, Any]) -> Dict[str, Any]:
     notice = str(payload.get("notification_type", "")).strip().upper()
     event = str(payload.get("event", "")).strip().lower()
     reopened = notice == "ISSUE_REOPENED" or event.endswith("issue reopened")
+    if reopened:
+        import_matching.cancel_close(issue_id)
     if (notice == "ISSUE_RESOLVED" or event.endswith("issue resolved")
             or str(raw_issue.get("issue_status", "")).upper() in ("RESOLVED", "2")):
         _withdraw_issue(issue_id)
