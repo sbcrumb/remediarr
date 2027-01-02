@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 
@@ -7,9 +8,13 @@ from fastapi import APIRouter, Header, Request, HTTPException
 
 from app.config import cfg
 from app.logging import log
+from app.services import radarr, sonarr
 from app.webhooks.handlers import handle_jellyseerr, handle_sonarr_import, handle_radarr_import
 
 router = APIRouter()
+
+# Keep replies and import callbacks from racing a search that is still starting.
+_headless = asyncio.Lock()
 
 
 def _eq(a: str, b: str) -> bool:
@@ -62,27 +67,48 @@ async def jellyseerr_webhook(
     _verify_shared_secret(raw, x_jellyseerr_signature)
 
     payload = await req.json()
-    return await handle_jellyseerr(payload)
+    async with _headless:
+        return await handle_jellyseerr(payload)
+
+
+async def _import_webhook(req: Request, service: str, instance: int | None = None) -> dict:
+    # Sonarr and Radarr only support the shared header.
+    _verify_header(req)
+    try:
+        payload = await req.json()
+    except ValueError:
+        raise HTTPException(400, "Invalid webhook JSON.") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Expected a webhook object.")
+
+    manager = sonarr if service == "sonarr" else radarr
+    libraries = manager.instances()
+    if instance is not None and instance not in libraries:
+        raise HTTPException(404, f"Unknown {service.title()} instance.")
+
+    if payload.get("eventType") != "Download":
+        return {"ok": True, "detail": "ignored: not an import event"}
+
+    handler = handle_sonarr_import if service == "sonarr" else handle_radarr_import
+    async with _headless:
+        return await handler(payload, instance=instance)
 
 
 @router.post("/webhook/sonarr")
 async def sonarr_webhook(req: Request):
-    # Sonarr's "On Import" Connect webhook. Used only when CONFIRM_REPLACEMENT_IMPORT
-    # is on: it confirms a previously-armed issue's replacement actually imported,
-    # then the handler closes the Seerr issue. Authenticated with the same custom
-    # header as the Jellyseerr webhook (Sonarr Connect supports custom headers but
-    # not the HMAC signature, so only the header check applies here).
-    _verify_header(req)
-    payload = await req.json()
-    return await handle_sonarr_import(payload)
+    return await _import_webhook(req, "sonarr")
+
+
+@router.post("/webhook/sonarr/{instance:int}")
+async def sonarr_instance_webhook(req: Request, instance: int):
+    return await _import_webhook(req, "sonarr", instance)
 
 
 @router.post("/webhook/radarr")
 async def radarr_webhook(req: Request):
-    # Radarr "On Import" Connect webhook. Used only when CONFIRM_REPLACEMENT_IMPORT
-    # is on: confirms a previously-armed movie issue's replacement actually imported,
-    # then closes the Seerr issue. Authenticated with the same custom header as the
-    # other webhooks (Radarr Connect supports custom headers but not HMAC signatures).
-    _verify_header(req)
-    payload = await req.json()
-    return await handle_radarr_import(payload)
+    return await _import_webhook(req, "radarr")
+
+
+@router.post("/webhook/radarr/{instance:int}")
+async def radarr_instance_webhook(req: Request, instance: int):
+    return await _import_webhook(req, "radarr", instance)
